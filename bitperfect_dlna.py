@@ -65,6 +65,13 @@ from fooyin_dlna_bridge import (  # noqa: E402
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
 APP_VERSION = "1.0.0"
+APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
+APP_DESCRIPTION = (
+    "Cast audio from this PC to a UPnP/DLNA MediaRenderer.\n\n"
+    "Supports direct original-byte playback of local files and MPRIS streams, "
+    "PulseAudio/PipeWire compatibility streaming (FLAC or Opus), automatic "
+    "renderer discovery, and compact tray playback controls."
+)
 LOG = logging.getLogger("bitperfect-dlna")
 
 CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
@@ -3276,8 +3283,18 @@ class TrayApp:
         dialog = Gtk.AboutDialog()
         dialog.set_program_name(APP_NAME)
         dialog.set_version(APP_VERSION)
-        dialog.set_comments("Cast bit-perfect audio from this PC to a DLNA renderer.")
-        dialog.set_logo_icon_name("audio-speakers")
+        dialog.set_comments(APP_DESCRIPTION)
+        dialog.set_website(APP_WEBSITE)
+        dialog.set_website_label("GitHub repository")
+        dialog.set_authors(["Anton <anton.b1978@gmail.com>"])
+        dialog.set_copyright("Copyright © 2026 Anton")
+        try:
+            logo = GdkPixbuf.Pixbuf.new_from_file_at_size(
+                str(ICON_DIR / f"{TRAY_ICON_FILES['audio-speakers']}.svg"), 96, 96
+            )
+            dialog.set_logo(logo)
+        except Exception:
+            dialog.set_logo_icon_name(_tray_icon_name("audio-speakers"))
         dialog.set_license_type(Gtk.License.GPL_3_0)
         dialog.set_wrap_license(True)
         dialog.connect("response", lambda d, _response: d.destroy())

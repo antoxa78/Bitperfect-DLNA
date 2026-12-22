@@ -578,6 +578,22 @@ class TrayUiTests(unittest.TestCase):
             compact_popdown.assert_not_called()
             full_popdown.assert_not_called()
 
+    def test_about_dialog_includes_description_and_project_info(self):
+        dialog = Mock()
+        with patch.object(app.Gtk, "AboutDialog", return_value=dialog):
+            self.tray._on_about()
+        dialog.set_program_name.assert_called_once_with(app.APP_NAME)
+        dialog.set_version.assert_called_once_with(app.APP_VERSION)
+        dialog.set_comments.assert_called_once_with(app.APP_DESCRIPTION)
+        dialog.set_website.assert_called_once_with(app.APP_WEBSITE)
+        dialog.set_website_label.assert_called_once_with("GitHub repository")
+        dialog.set_authors.assert_called_once()
+        dialog.set_copyright.assert_called_once()
+        dialog.set_license_type.assert_called_once_with(app.Gtk.License.GPL_3_0)
+        dialog.set_wrap_license.assert_called_once_with(True)
+        dialog.show_all.assert_called_once()
+        dialog.present.assert_called_once()
+
     def test_menu_task_failure_restores_action(self):
         dialog = Mock()
         with patch.object(app.Gtk, "MessageDialog", return_value=dialog):
