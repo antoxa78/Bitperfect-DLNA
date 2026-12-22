@@ -64,7 +64,7 @@ from fooyin_dlna_bridge import (  # noqa: E402
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -2720,8 +2720,12 @@ class TrayApp:
                 self.xapp_icon.set_primary_menu(self.control_menu)
                 self.xapp_icon.set_secondary_menu(self.menu)
                 # XApp opens menus in its default button-release handler.
-                # Release the other popup's grab on press, before that handler runs.
-                self.xapp_icon.connect("button-press-event", self._on_xapp_button)
+                # Close every open tray menu on press so that handler always
+                # pops up an unmapped menu (re-showing a mapped menu, or
+                # showing one menu while another is mapped, wedges GTK).
+                self._xapp_was_open = False
+                self.xapp_icon.connect("button-press-event", self._on_xapp_button_press)
+                self.xapp_icon.connect("button-release-event", self._on_xapp_button_release)
                 self.xapp_icon.set_visible(True)
                 self._use_xapp = True
                 LOG.info(
@@ -2811,16 +2815,33 @@ class TrayApp:
         if other.get_mapped():
             other.popdown()
 
-    def _on_xapp_button(self, _icon, _x, _y, button, _time, _panel_position) -> None:
-        if button == 1:
-            self._close_submenus(self.menu)
-            if self.menu.get_mapped():
-                self.menu.popdown()
-        elif button == 3:
-            self._close_submenus(self.menu)
-            self._close_submenus(self.control_menu)
-            if self.control_menu.get_mapped():
-                self.control_menu.popdown()
+    def _close_tray_menus(self) -> None:
+        self._close_submenus(self.menu)
+        self._close_submenus(self.control_menu)
+        for menu in (self.menu, self.control_menu):
+            if menu.get_mapped():
+                menu.popdown()
+
+    def _on_xapp_button_press(self, _icon, _x, _y, button, _time, _panel_position) -> None:
+        if button not in (1, 3):
+            return
+        pressed_menu = self.control_menu if button == 1 else self.menu
+        self._xapp_was_open = pressed_menu.get_mapped()
+        self._close_tray_menus()
+
+    def _on_xapp_button_release(self, _icon, _x, _y, button, _time, _panel_position) -> None:
+        if button not in (1, 3):
+            return
+        was_open = self._xapp_was_open
+        self._xapp_was_open = False
+        if not was_open:
+            return
+        # XApp re-opened the same menu in its default release handler; close
+        # it again so clicking the same button toggles the menu off.
+        menu = self.control_menu if button == 1 else self.menu
+        self._close_submenus(menu)
+        if menu.get_mapped():
+            menu.popdown()
 
     def _on_status_activate(self, icon) -> None:
         LOG.debug("Status icon left click")

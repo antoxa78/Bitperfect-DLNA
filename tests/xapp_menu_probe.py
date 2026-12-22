@@ -21,8 +21,18 @@ def main():
     ))
     print("Tray ready", app.Gdk.Display.get_default().__gtype__.name, flush=True)
     bus = app.Gio.bus_get_sync(app.Gio.BusType.SESSION, None)
-    buttons = iter((1, 3, 1, 3))
+    steps = iter((
+        (1, (True, False)),   # left click opens compact controls
+        (1, (False, False)),  # same button closes them again
+        (1, (True, False)),
+        (3, (False, True)),   # switch to full menu
+        (3, (False, False)),  # same button closes it again
+        (3, (False, True)),
+        (1, (True, False)),   # switch back to compact controls
+        (3, (False, True)),
+    ))
     current_button = 1
+    expected = (False, False)
     failures = []
     skipped = False
 
@@ -47,8 +57,7 @@ def main():
 
     def inspect():
         actual = (tray.control_menu.get_mapped(), tray.menu.get_mapped())
-        print("Mapped", actual, flush=True)
-        expected = (current_button == 1, current_button == 3)
+        print("Mapped", current_button, actual, "expected", expected, flush=True)
         if actual != expected:
             fail(f"Button {current_button}: mapped={actual}, expected={expected}")
         else:
@@ -56,9 +65,9 @@ def main():
         return False
 
     def advance():
-        nonlocal current_button
+        nonlocal current_button, expected
         try:
-            current_button = next(buttons)
+            current_button, expected = next(steps)
         except StopIteration:
             app.Gtk.main_quit()
             return

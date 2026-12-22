@@ -548,35 +548,78 @@ class TrayUiTests(unittest.TestCase):
         system_popdown.assert_called_once()
         icon_popdown.assert_called_once()
 
-    def test_xapp_button_switches_menus_before_default_handler(self):
+    def test_xapp_press_closes_menus_before_default_handler(self):
         with patch.object(self.tray, "_close_submenus") as close_submenus, \
                 patch.object(self.tray.menu, "get_mapped", return_value=True), \
                 patch.object(self.tray.menu, "popdown") as full_popdown, \
+                patch.object(self.tray.control_menu, "get_mapped", return_value=False), \
                 patch.object(self.tray.control_menu, "popdown") as compact_popdown:
-            self.tray._on_xapp_button(None, 0, 0, 1, 0, 0)
+            self.tray._on_xapp_button_press(None, 0, 0, 1, 0, 0)
             full_popdown.assert_called_once()
             compact_popdown.assert_not_called()
-            close_submenus.assert_called_with(self.tray.menu)
-        with patch.object(self.tray, "_close_submenus") as close_submenus, \
-                patch.object(self.tray.control_menu, "get_mapped", return_value=True), \
-                patch.object(self.tray.menu, "popdown") as full_popdown, \
-                patch.object(self.tray.control_menu, "popdown") as compact_popdown:
-            self.tray._on_xapp_button(None, 0, 0, 3, 0, 0)
-            compact_popdown.assert_called_once()
-            full_popdown.assert_not_called()
+            self.assertFalse(self.tray._xapp_was_open)
             self.assertEqual(
                 {id(call.args[0]) for call in close_submenus.call_args_list},
                 {id(self.tray.menu), id(self.tray.control_menu)},
             )
+            self.tray._on_xapp_button_release(None, 0, 0, 1, 0, 0)
+            full_popdown.assert_called_once()
+            compact_popdown.assert_not_called()
+        with patch.object(self.tray, "_close_submenus") as close_submenus, \
+                patch.object(self.tray.menu, "get_mapped", return_value=False), \
+                patch.object(self.tray.control_menu, "get_mapped", return_value=True), \
+                patch.object(self.tray.menu, "popdown") as full_popdown, \
+                patch.object(self.tray.control_menu, "popdown") as compact_popdown:
+            self.tray._on_xapp_button_press(None, 0, 0, 3, 0, 0)
+            compact_popdown.assert_called_once()
+            full_popdown.assert_not_called()
+            self.assertFalse(self.tray._xapp_was_open)
+            self.assertEqual(
+                {id(call.args[0]) for call in close_submenus.call_args_list},
+                {id(self.tray.menu), id(self.tray.control_menu)},
+            )
+            self.tray._on_xapp_button_release(None, 0, 0, 3, 0, 0)
+            compact_popdown.assert_called_once()
+            full_popdown.assert_not_called()
         with patch.object(self.tray.menu, "get_mapped", return_value=False), \
                 patch.object(self.tray.control_menu, "get_mapped", return_value=False), \
                 patch.object(self.tray.control_menu, "popdown") as compact_popdown, \
                 patch.object(self.tray.menu, "popdown") as full_popdown:
-            self.tray._on_xapp_button(None, 0, 0, 1, 0, 0)
-            self.tray._on_xapp_button(None, 0, 0, 3, 0, 0)
-            self.tray._on_xapp_button(None, 0, 0, 2, 0, 0)
+            self.tray._on_xapp_button_press(None, 0, 0, 1, 0, 0)
+            self.tray._on_xapp_button_press(None, 0, 0, 3, 0, 0)
+            self.tray._on_xapp_button_press(None, 0, 0, 2, 0, 0)
+            self.tray._on_xapp_button_release(None, 0, 0, 2, 0, 0)
             compact_popdown.assert_not_called()
             full_popdown.assert_not_called()
+
+    def test_xapp_same_button_click_toggles_menu_off(self):
+        for button, target, prefix in (
+            (1, "control", "compact"),
+            (3, "menu", "full"),
+        ):
+            with self.subTest(button=button):
+                mapped = {"menu": False, "control": False}
+                mapped[target] = True
+                with patch.object(self.tray.menu, "get_mapped", side_effect=lambda: mapped["menu"]), \
+                        patch.object(self.tray.control_menu, "get_mapped", side_effect=lambda: mapped["control"]), \
+                        patch.object(self.tray.menu, "popdown") as full_popdown, \
+                        patch.object(self.tray.control_menu, "popdown") as compact_popdown:
+                    # A second press on the button whose menu is open closes
+                    # that menu before XApp's release handler runs.
+                    self.tray._on_xapp_button_press(None, 0, 0, button, 0, 0)
+                    self.assertTrue(self.tray._xapp_was_open)
+                    self.assertEqual(
+                        (compact_popdown.call_count, full_popdown.call_count),
+                        (1, 0) if prefix == "compact" else (0, 1),
+                    )
+                    # XApp re-opened the same menu on release; close it again
+                    # so the click toggles the menu off.
+                    self.tray._on_xapp_button_release(None, 0, 0, button, 0, 0)
+                    self.assertFalse(self.tray._xapp_was_open)
+                    self.assertEqual(
+                        (compact_popdown.call_count, full_popdown.call_count),
+                        (2, 0) if prefix == "compact" else (0, 2),
+                    )
 
     def test_about_dialog_includes_description_and_project_info(self):
         dialog = Mock()
