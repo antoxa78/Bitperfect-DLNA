@@ -65,12 +65,14 @@ from fooyin_dlna_bridge import (  # noqa: E402
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
 APP_VERSION = "1.0.0"
+APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
     "Cast audio from this PC to a UPnP/DLNA MediaRenderer.\n\n"
     "Supports direct original-byte playback of local files and MPRIS streams, "
     "PulseAudio/PipeWire compatibility streaming (FLAC or Opus), automatic "
-    "renderer discovery, and compact tray playback controls."
+    "renderer discovery, and compact tray playback controls.\n\n"
+    f"Created by {APP_AUTHOR}"
 )
 LOG = logging.getLogger("bitperfect-dlna")
 
@@ -3285,9 +3287,9 @@ class TrayApp:
         dialog.set_version(APP_VERSION)
         dialog.set_comments(APP_DESCRIPTION)
         dialog.set_website(APP_WEBSITE)
-        dialog.set_website_label("GitHub repository")
-        dialog.set_authors(["Anton <anton.b1978@gmail.com>"])
-        dialog.set_copyright("Copyright © 2026 Anton")
+        dialog.set_website_label(f"GitHub page: {APP_WEBSITE}")
+        dialog.set_authors([f"Created by {APP_AUTHOR}"])
+        dialog.set_copyright(f"Created by {APP_AUTHOR} · Copyright © 2026 {APP_AUTHOR}")
         try:
             logo = GdkPixbuf.Pixbuf.new_from_file_at_size(
                 str(ICON_DIR / f"{TRAY_ICON_FILES['audio-speakers']}.svg"), 96, 96
