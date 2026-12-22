@@ -1,5 +1,7 @@
 # Bitperfect DLNA
 
+[![CI](https://github.com/antoxa78/Bitperfect-DLNA/actions/workflows/ci.yml/badge.svg)](https://github.com/antoxa78/Bitperfect-DLNA/actions/workflows/ci.yml)
+
 Desktop-side tools for casting audio from a Linux PC to a UPnP/DLNA
 MediaRenderer, including bit-perfect direct casting of local files and
 MPRIS streams to the built-in DLNA renderer in
@@ -229,6 +231,9 @@ the runtime dependencies listed under Requirements, including `gir1.2-xapp-1.0`,
 ```bash
 sudo apt install ./dist/bitperfect-dlna_1.0.0_all.deb
 ```
+
+GitHub Actions runs the regression tests, validates packaging files, builds
+the `.deb`, and uploads it as the `bitperfect-dlna_1.0.0_all` workflow artifact.
 
 Installed commands:
 
