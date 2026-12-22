@@ -2115,7 +2115,7 @@ class Engine:
                 detail = self.manual_title
                 if self.manual_queue:
                     detail = f"{detail} (+{len(self.manual_queue)} queued)"
-                self._set_ui("Bit-perfect file", detail)
+                self._set_ui("Direct playback", detail)
                 self._publish()
                 return
 
@@ -2888,7 +2888,7 @@ class TrayApp:
         try:
             status = "Ready to cast" if state.status == "Idle" else state.status
             if state.manual_playing and state.manual_paused:
-                status = "Paused · Bit-perfect file"
+                status = "Paused · Direct playback"
             for item in (self.status_item, self.compact_status_item):
                 _set_menu_text(item, status)
             for item in (self.detail_item, self.compact_detail_item):

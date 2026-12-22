@@ -624,7 +624,7 @@ class TrayUiTests(unittest.TestCase):
                 self.assertEqual((before.width, before.height), (after.width, after.height))
                 self.assertEqual(self.tray.compact_detail_item.get_tooltip_text(), detail)
                 self.assertNotIn("\n", self.tray.compact_detail_item.get_label())
-                self.assertEqual(self.tray.compact_status_item.get_label(), "Paused · Bit-perfect file")
+                self.assertEqual(self.tray.compact_status_item.get_label(), "Paused · Direct playback")
                 for item in menu.get_children():
                     if item.get_visible():
                         row = item.get_allocation()
