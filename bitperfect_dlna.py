@@ -2660,7 +2660,6 @@ class TrayApp:
         self.menu.append(self.quit_item)
 
         self.menu.show_all()
-        self.menu.connect("hide", self._on_full_menu_hide)
 
         # Compact popup shown on left click (StatusIcon backend): playback
         # controls and current audio info only.
@@ -2797,23 +2796,23 @@ class TrayApp:
             if submenu.get_mapped():
                 submenu.popdown()
 
-    def _on_full_menu_hide(self, *_args) -> None:
-        self._close_submenus(self.menu)
-
     def _close_other_tray_menu(self, menu: Gtk.Menu) -> None:
         self._close_submenus(self.menu)
         self._close_submenus(self.control_menu)
         other = self.menu if menu is self.control_menu else self.control_menu
-        other.popdown()
+        if other.get_mapped():
+            other.popdown()
 
     def _on_xapp_button(self, _icon, _x, _y, button, _time, _panel_position) -> None:
         if button == 1:
             self._close_submenus(self.menu)
-            self.menu.popdown()
+            if self.menu.get_mapped():
+                self.menu.popdown()
         elif button == 3:
             self._close_submenus(self.menu)
             self._close_submenus(self.control_menu)
-            self.control_menu.popdown()
+            if self.control_menu.get_mapped():
+                self.control_menu.popdown()
 
     def _on_status_activate(self, icon) -> None:
         LOG.debug("Status icon left click")

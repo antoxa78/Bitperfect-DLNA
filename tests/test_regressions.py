@@ -524,22 +524,33 @@ class TrayUiTests(unittest.TestCase):
             self.tray._on_status_activate(Mock())
         popup.assert_called_once()
 
-    def test_full_menu_hide_closes_all_submenus(self):
-        cast_menu = self.tray.cast_menu_item.get_submenu()
+    def test_close_submenus_closes_nested_menus(self):
         settings_menu = self.tray.settings_menu_item.get_submenu()
+        system_menu = self.tray.system_menu_item.get_submenu()
+        icon_menu = None
+        for child in system_menu.get_children():
+            if (isinstance(child, app.Gtk.MenuItem) and child.get_submenu() is not None
+                    and self.tray.tray_icon_items["audio-speakers"] in child.get_submenu().get_children()):
+                icon_menu = child.get_submenu()
+                break
+        self.assertIsNotNone(icon_menu)
         with patch.object(self.tray.renderer_menu, "get_mapped", return_value=True), \
                 patch.object(self.tray.renderer_menu, "popdown") as renderer_popdown, \
-                patch.object(cast_menu, "get_mapped", return_value=True), \
-                patch.object(cast_menu, "popdown") as cast_popdown, \
                 patch.object(settings_menu, "get_mapped", return_value=True), \
-                patch.object(settings_menu, "popdown") as settings_popdown:
-            self.tray._on_full_menu_hide()
+                patch.object(settings_menu, "popdown") as settings_popdown, \
+                patch.object(system_menu, "get_mapped", return_value=True), \
+                patch.object(system_menu, "popdown") as system_popdown, \
+                patch.object(icon_menu, "get_mapped", return_value=True), \
+                patch.object(icon_menu, "popdown") as icon_popdown:
+            self.tray._close_submenus(self.tray.menu)
         renderer_popdown.assert_called_once()
-        cast_popdown.assert_called_once()
         settings_popdown.assert_called_once()
+        system_popdown.assert_called_once()
+        icon_popdown.assert_called_once()
 
     def test_xapp_button_switches_menus_before_default_handler(self):
         with patch.object(self.tray, "_close_submenus") as close_submenus, \
+                patch.object(self.tray.menu, "get_mapped", return_value=True), \
                 patch.object(self.tray.menu, "popdown") as full_popdown, \
                 patch.object(self.tray.control_menu, "popdown") as compact_popdown:
             self.tray._on_xapp_button(None, 0, 0, 1, 0, 0)
@@ -547,6 +558,7 @@ class TrayUiTests(unittest.TestCase):
             compact_popdown.assert_not_called()
             close_submenus.assert_called_with(self.tray.menu)
         with patch.object(self.tray, "_close_submenus") as close_submenus, \
+                patch.object(self.tray.control_menu, "get_mapped", return_value=True), \
                 patch.object(self.tray.menu, "popdown") as full_popdown, \
                 patch.object(self.tray.control_menu, "popdown") as compact_popdown:
             self.tray._on_xapp_button(None, 0, 0, 3, 0, 0)
@@ -556,8 +568,12 @@ class TrayUiTests(unittest.TestCase):
                 {id(call.args[0]) for call in close_submenus.call_args_list},
                 {id(self.tray.menu), id(self.tray.control_menu)},
             )
-        with patch.object(self.tray.control_menu, "popdown") as compact_popdown, \
+        with patch.object(self.tray.menu, "get_mapped", return_value=False), \
+                patch.object(self.tray.control_menu, "get_mapped", return_value=False), \
+                patch.object(self.tray.control_menu, "popdown") as compact_popdown, \
                 patch.object(self.tray.menu, "popdown") as full_popdown:
+            self.tray._on_xapp_button(None, 0, 0, 1, 0, 0)
+            self.tray._on_xapp_button(None, 0, 0, 3, 0, 0)
             self.tray._on_xapp_button(None, 0, 0, 2, 0, 0)
             compact_popdown.assert_not_called()
             full_popdown.assert_not_called()
