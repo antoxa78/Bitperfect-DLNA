@@ -2720,9 +2720,8 @@ class TrayApp:
                 self.xapp_icon.set_primary_menu(self.control_menu)
                 self.xapp_icon.set_secondary_menu(self.menu)
                 # XApp opens menus in its default button-release handler.
-                # Release the other popup's grab before that handler runs.
+                # Release the other popup's grab on press, before that handler runs.
                 self.xapp_icon.connect("button-press-event", self._on_xapp_button)
-                self.xapp_icon.connect("button-release-event", self._on_xapp_button)
                 self.xapp_icon.set_visible(True)
                 self._use_xapp = True
                 LOG.info(
