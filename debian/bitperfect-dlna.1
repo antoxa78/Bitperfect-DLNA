@@ -1,0 +1,48 @@
+.TH BITPERFECT-DLNA 1 "2026-12-22" "Bitperfect DLNA 1.0.0" "User Commands"
+.SH NAME
+bitperfect-dlna \- cast audio from this PC to a UPnP/DLNA MediaRenderer
+.SH SYNOPSIS
+.B bitperfect-dlna
+[\fB\-\-debug\fR] [\fB\-\-no-tray\fR]
+.SH DESCRIPTION
+.B bitperfect-dlna
+is a GTK3 tray application that casts audio from a Linux desktop to a
+UPnP/DLNA MediaRenderer. It can cast MPRIS media players bit-perfectly from
+their original file or stream URL, cast local audio files and folders with
+queue and playback controls, and stream PulseAudio/PipeWire system audio in
+compatibility mode.
+.PP
+Left-clicking the tray icon opens compact playback controls on XApp and legacy
+status icon desktops; right-clicking opens the full application menu.
+.SH OPTIONS
+.TP
+.B \-\-debug
+Enable debug logging.
+.TP
+.B \-\-no-tray
+Run the engine without the tray UI and print state changes to standard output.
+.SH COMMANDS
+.TP
+.B bitperfect-dlna-cast-file
+Cast one local audio file or stream URL directly to a renderer using the
+original bytes.
+.TP
+.B bitperfect-dlna-pulse-cast
+Stream PulseAudio/PipeWire system audio to a renderer.
+.TP
+.B bitperfect-dlna-fooyin-bridge
+Run the legacy fooyin MPRIS direct-cast bridge.
+.SH FILES
+.TP
+.I ~/.config/bitperfect-dlna/settings.json
+Persistent application settings.
+.TP
+.I ~/.local/state/bitperfect-dlna/app.log
+Application log file.
+.TP
+.I ~/.config/autostart/bitperfect-dlna.desktop
+Optional autostart entry created from the tray menu.
+.SH SEE ALSO
+.BR pactl (1),
+.BR ffmpeg (1),
+.BR ffprobe (1)

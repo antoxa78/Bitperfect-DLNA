@@ -1,0 +1,646 @@
+import copy
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import bitperfect_dlna as app
+import dlna_cast_file as direct
+import dlna_pulse_cast as core
+
+
+def renderer(location="http://renderer.test/device.xml", udn="uuid:renderer"):
+    return core.Renderer(
+        location, "Test renderer", udn,
+        "http://renderer.test/control", "urn:schemas-upnp-org:service:AVTransport:1",
+        None, None,
+    )
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        self.settings = copy.deepcopy(app.DEFAULT_SETTINGS)
+        self.loader = patch.object(app, "load_settings", return_value=self.settings)
+        self.saver = patch.object(app, "save_settings")
+        self.cache = patch.object(core, "_save_cached_location")
+        for patcher in (self.loader, self.saver, self.cache):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.states = []
+        self.engine = app.Engine(self.states.append)
+        self.engine.pulse = Mock()
+        self.engine.monitor = Mock()
+        self.engine.monitor.poll.return_value = []
+
+    def remember_selection(self, device):
+        self.settings["renderer_location"] = device.location
+        self.settings["renderer_udn"] = device.udn
+        self.settings["remembered_renderers"] = [app.renderer_to_dict(device)]
+
+    def test_remembered_device_is_not_a_verified_connection(self):
+        self.remember_selection(renderer())
+        self.assertIsNone(self.engine._choose_renderer([]))
+
+    def test_selected_url_is_tried_when_ssdp_fails(self):
+        device = renderer()
+        self.remember_selection(device)
+        with patch.object(core, "discover_renderers", side_effect=RuntimeError("No SSDP replies")), \
+                patch.object(core, "fetch_renderer", return_value=device) as fetch:
+            self.assertEqual(self.engine._get_renderer(), device)
+        fetch.assert_called_once()
+        self.assertIn(device, self.engine.renderers)
+
+    def test_failed_direct_fetch_does_not_report_connected(self):
+        device = renderer()
+        self.remember_selection(device)
+        other = renderer("http://other.test/device.xml", "uuid:other")
+        with patch.object(core, "discover_renderers", return_value=[other]), \
+                patch.object(core, "fetch_renderer", side_effect=OSError("offline")):
+            self.assertIsNone(self.engine._get_renderer())
+
+    def test_selection_in_manual_mode_survives_rediscovery(self):
+        self.settings["discovery_method"] = "manual"
+        self.settings["manual_renderer_url"] = "http://old.test/device.xml"
+        self.engine.select_renderer("http://new.test/device.xml")
+        self.assertEqual(self.settings["manual_renderer_url"], "http://new.test/device.xml")
+
+    def test_completed_empty_scan_is_not_still_searching(self):
+        with patch.object(core, "discover_renderers", side_effect=RuntimeError("No SSDP replies")):
+            self.engine._get_renderer()
+        self.engine._publish()
+        self.assertTrue(self.states[0].searching)
+        self.assertFalse(self.states[-1].searching)
+
+    def test_inactive_cast_cleanup_does_not_stop_other_playback(self):
+        self.engine._call = Mock()
+        device = renderer()
+        self.engine._release_manual(device, stop=True)
+        self.engine._release_mpris(device, stop=True)
+        self.engine._release_compat(device, stop=True)
+        self.engine._call.assert_not_called()
+
+    def test_active_cast_cleanup_stops_once(self):
+        device = renderer()
+        for attribute, release in (
+            ("manual_active", self.engine._release_manual),
+            ("mpris_key", self.engine._release_mpris),
+            ("compat_active", self.engine._release_compat),
+        ):
+            with self.subTest(attribute=attribute):
+                self.engine._call = Mock()
+                setattr(self.engine, attribute, True)
+                release(device, stop=True)
+                self.engine._call.assert_called_once_with(
+                    device, "Stop", {"InstanceID": "0"}, timeout=2.0
+                )
+                release(device, stop=True)
+                self.assertEqual(self.engine._call.call_count, 1)
+
+    def test_codec_change_does_not_stop_manual_playback(self):
+        self.engine.renderer = renderer()
+        self.engine.manual_active = True
+        self.engine.manual_seen_active = True
+        self.engine.manual_title = "Current track"
+        self.engine._state_and_uri = Mock(return_value=("PLAYING", "http://track.test"))
+        self.engine._call = Mock()
+        self.engine.set_compat_codec("opus")
+        self.engine._tick()
+        self.engine._call.assert_not_called()
+        self.assertTrue(self.engine.manual_active)
+
+    def test_shutdown_waits_for_slow_operation_and_cleanup(self):
+        entered = threading.Event()
+        completed = threading.Event()
+
+        def slow_tick():
+            entered.set()
+            self.engine._stop.wait(10)
+            # Simulate a request already in flight exceeding the old join timeout.
+            threading.Event().wait(4.1)
+
+        self.engine._tick = slow_tick
+        self.engine._cleanup = completed.set
+        self.engine.start()
+        self.assertTrue(entered.wait(2))
+        try:
+            self.engine.stop()
+            self.assertTrue(completed.is_set())
+        finally:
+            self.engine._thread.join(10)
+
+    def test_manual_file_publishes_and_clears_audio_properties(self):
+        class Server:
+            port = 12345
+            track_path = "/track/track.flac"
+
+            def start(self):
+                pass
+
+            def shutdown(self):
+                pass
+
+        metadata = {
+            "title": "Track", "artist": "Artist", "album": "Album",
+            "duration_ms": 1000, "codec": "FLAC", "sample_rate": 44100,
+            "bit_depth": 16, "bitrate_kbps": 1411,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "track.flac"
+            path.write_bytes(b"audio")
+            self.engine._ensure_volume = Mock()
+            self.engine._call = Mock()
+            with patch.object(direct, "FileServer", return_value=Server()), \
+                    patch.object(direct, "probe_metadata", return_value=metadata), \
+                    patch.object(core, "local_ip_for", return_value="127.0.0.1"):
+                self.engine._start_manual(renderer(), str(path))
+        self.engine._publish()
+        self.assertEqual(
+            self.states[-1].audio_properties,
+            "FLAC · 44.1 kHz · 16-bit · 1,411 kbps",
+        )
+        self.engine._release_manual(None, stop=False)
+        self.engine._publish()
+        self.assertEqual(self.states[-1].audio_properties, "")
+
+    def test_mpris_file_publishes_audio_properties(self):
+        class Server:
+            port = 12346
+            track_path = "/track/track.flac"
+
+            def start(self):
+                pass
+
+            def shutdown(self):
+                pass
+
+        metadata = {
+            "title": "Track", "artist": "Artist", "album": "Album",
+            "duration_ms": 1000, "codec": "FLAC", "sample_rate": 96000,
+            "bit_depth": 24, "bitrate_kbps": 2500,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "track.flac"
+            path.write_bytes(b"audio")
+            info = {
+                "kind": "file", "source": str(path), "key": f"file:track|{path}",
+                "bus": "org.mpris.MediaPlayer2.fooyin", "identity": "fooyin",
+                "metadata": {
+                    "title": "Track", "artist": "Artist",
+                    "album": "Album", "length_us": 1_000_000,
+                },
+            }
+            self.engine._ensure_volume = Mock()
+            self.engine._call = Mock()
+            self.engine._try_seek = Mock()
+            with patch.object(direct, "FileServer", return_value=Server()), \
+                    patch.object(direct, "probe_metadata", return_value=metadata), \
+                    patch.object(core, "local_ip_for", return_value="127.0.0.1"):
+                self.engine._mpris_start(renderer(), info, 0)
+        self.engine._publish()
+        self.assertEqual(
+            self.states[-1].audio_properties,
+            "FLAC · 96 kHz · 24-bit · 2,500 kbps",
+        )
+        self.engine._release_mpris(None, stop=False)
+        self.engine._publish()
+        self.assertEqual(self.states[-1].audio_properties, "")
+
+    def test_compatibility_stream_properties_follow_settings(self):
+        self.engine.compat_active = True
+        self.settings["compat_codec"] = "flac"
+        self.engine._publish()
+        self.assertEqual(self.states[-1].audio_properties, "FLAC · 48 kHz · 16-bit")
+        self.settings["compat_codec"] = "opus"
+        self.settings["compat_bitrate"] = "192k"
+        self.engine._publish()
+        self.assertEqual(self.states[-1].audio_properties, "Opus · 48 kHz · 192 kbps")
+
+
+class DescriptionTests(unittest.TestCase):
+    def test_control_urls_respect_device_urlbase(self):
+        for base, expected in (
+            ("http://renderer.test:9876/services/", "http://renderer.test:9876/services/av"),
+            ("", "http://renderer.test/descriptions/av"),
+        ):
+            with self.subTest(base=base):
+                xml = f"""<root xmlns="urn:schemas-upnp-org:device-1-0">
+                  <URLBase>{base}</URLBase>
+                  <device>
+                    <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+                    <serviceList><service>
+                      <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                      <controlURL>av</controlURL>
+                    </service></serviceList>
+                  </device>
+                </root>"""
+                with patch.object(core.urllib.request, "urlopen", return_value=io.BytesIO(xml.encode())):
+                    device = core.fetch_renderer("http://renderer.test/descriptions/device.xml")
+                self.assertEqual(device.avtransport_control, expected)
+
+class MetadataTests(unittest.TestCase):
+    def test_ffprobe_tags_duration_and_audio_properties_are_used(self):
+        result = subprocess.CompletedProcess([], 0, json.dumps({
+            "format": {"duration": "2.5", "bit_rate": "1411200", "tags": {
+                "TITLE": "Tagged title", "ARTIST": "Artist", "ALBUM": "Album",
+            }},
+            "streams": [{
+                "codec_name": "flac", "sample_rate": "44100",
+                "bits_per_raw_sample": "16", "bits_per_sample": "0",
+                "sample_fmt": "s16", "bit_rate": "956000",
+            }],
+        }))
+        with patch.object(direct.shutil, "which", return_value="/usr/bin/ffprobe"), \
+                patch.object(direct.subprocess, "run", return_value=result):
+            self.assertEqual(direct.probe_metadata(Path("filename.flac")), {
+                "title": "Tagged title", "artist": "Artist",
+                "album": "Album", "duration_ms": 2500,
+                "codec": "FLAC", "sample_rate": 44100,
+                "bit_depth": 16, "bitrate_kbps": 956,
+            })
+
+    def test_audio_properties_formatting(self):
+        self.assertEqual(
+            app.format_audio_properties({
+                "codec": "FLAC", "sample_rate": 44100,
+                "bit_depth": 24, "bitrate_kbps": 1411,
+            }),
+            "FLAC · 44.1 kHz · 24-bit · 1,411 kbps",
+        )
+        self.assertEqual(
+            app.format_audio_properties({"codec": "Opus", "sample_rate": 48000, "bitrate_kbps": 192}),
+            "Opus · 48 kHz · 192 kbps",
+        )
+        self.assertEqual(app.format_audio_properties({}), "")
+
+    def test_compatibility_stream_audio_properties(self):
+        server = core.StreamServer.__new__(core.StreamServer)
+        server.monitor_source = "test.monitor"
+        server.verbose = False
+        server.codec = "flac"
+        server.bitrate = "192k"
+        self.assertIn("s16", server._encoder_command())
+        self.assertEqual(
+            app.format_audio_properties({
+                "codec": "FLAC", "sample_rate": 48000, "bit_depth": 16,
+            }),
+            "FLAC · 48 kHz · 16-bit",
+        )
+        self.assertEqual(
+            app.format_audio_properties({
+                "codec": "Opus", "sample_rate": 48000, "bitrate_kbps": 192,
+            }),
+            "Opus · 48 kHz · 192 kbps",
+        )
+
+
+class RendererMenuTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        initialized, _ = app.Gtk.init_check([])
+        if not initialized:
+            raise unittest.SkipTest("GTK display unavailable")
+
+    def setUp(self):
+        # Build only the widgets under review: no tray registration or engine I/O.
+        self.tray = app.TrayApp.__new__(app.TrayApp)
+        self.tray.engine = Mock()
+        self.tray._updating = True
+        self.tray.menu = app.Gtk.Menu()
+        self.tray.renderer_item = app.Gtk.MenuItem(label="Renderer")
+        self.tray.menu.append(self.tray.renderer_item)
+        self.tray.renderer_menu = app.Gtk.Menu()
+        self.tray.renderer_item.set_submenu(self.tray.renderer_menu)
+        self.tray._queue_menu_resize = Mock()
+        self.addCleanup(self.tray.menu.destroy)
+
+    def test_disconnected_renderer_has_no_checked_device(self):
+        entries = (("Renderer A", "http://a.test"), ("Renderer B", "http://b.test"))
+        self.tray._rebuild_renderer_menu(entries, "http://a.test", False)
+        # Exercise state application without constructing unrelated menu sections.
+        self.tray._select_renderer_menu_location("")
+        self.assertFalse(any(item.get_active() for item in self.tray.renderer_radio_items.values()))
+        self.tray._updating = False
+        self.tray.renderer_radio_items["http://a.test"].activate()
+        self.tray.engine.select_renderer.assert_called_once_with("http://a.test")
+
+    def test_replacing_submenu_destroys_detached_menu(self):
+        old = self.tray.renderer_menu
+        destroyed = Mock()
+        old.connect("destroy", destroyed)
+        with patch.object(self.tray.menu, "get_mapped", return_value=True):
+            self.tray._rebuild_renderer_menu((("Renderer", "http://a.test"),), "", False)
+        self.assertIsNot(old, self.tray.renderer_menu)
+        destroyed.assert_called_once()
+
+    def test_add_renderer_fetches_off_ui_thread(self):
+        self.tray._state = None
+        self.tray._quitting = False
+        self.tray.add_renderer_item = app.Gtk.MenuItem()
+        self.addCleanup(self.tray.add_renderer_item.destroy)
+        self.tray._prompt_url = Mock(return_value="http://renderer.test/device.xml")
+        ui_thread = threading.get_ident()
+        fetched = threading.Event()
+        device = renderer()
+        threads = []
+
+        def fetch(*args, **kwargs):
+            threads.append(threading.get_ident())
+            fetched.set()
+            return device
+
+        with patch.object(core, "fetch_renderer", side_effect=fetch):
+            self.tray._on_add_renderer_url()
+            self.assertTrue(fetched.wait(2))
+            self.assertNotEqual(threads, [ui_thread])
+            self.assertFalse(self.tray.add_renderer_item.get_sensitive())
+            self.settle_layout()
+        self.tray.engine.add_remembered_renderer.assert_called_once_with(device)
+        self.assertTrue(self.tray.add_renderer_item.get_sensitive())
+
+    @staticmethod
+    def settle_layout():
+        loop = app.GLib.MainLoop()
+        app.GLib.timeout_add(100, lambda: (loop.quit(), False)[1])
+        loop.run()
+
+    def test_discovery_updates_open_and_closed_submenus(self):
+        if app.Gdk.Display.get_default().__gtype__.name == "GdkWaylandDisplay":
+            self.skipTest("Synthetic popup events require X11; run with GDK_BACKEND=x11")
+        window = app.Gtk.Window(title="Renderer menu regression check")
+        button = app.Gtk.Button(label="Menu")
+        window.add(button)
+        self.addCleanup(window.destroy)
+        window.show_all()
+        self.settle_layout()
+        event = app.Gdk.Event.new(app.Gdk.EventType.BUTTON_PRESS)
+        event.window = button.get_window()
+        event.button = 3
+        event.time = app.Gdk.CURRENT_TIME
+        event.set_device(window.get_display().get_default_seat().get_pointer())
+
+        def open_main():
+            self.tray.menu.show_all()
+            self.tray.menu.popup_at_widget(
+                button, app.Gdk.Gravity.SOUTH_WEST, app.Gdk.Gravity.NORTH_WEST, event
+            )
+            self.settle_layout()
+            self.assertTrue(self.tray.menu.get_mapped())
+
+        def open_submenu():
+            self.tray.renderer_menu.popup_at_widget(
+                self.tray.renderer_item,
+                app.Gdk.Gravity.EAST, app.Gdk.Gravity.NORTH_WEST, event,
+            )
+            self.settle_layout()
+            self.assertTrue(self.tray.renderer_menu.get_mapped())
+
+        def assert_rows_visible(expected):
+            self.settle_layout()
+            menu = self.tray.renderer_menu
+            rows = [item for item in menu.get_children() if item.get_visible()]
+            self.assertEqual([item.get_label() for item in rows], expected)
+            allocated = menu.get_allocation()
+            self.assertGreaterEqual(allocated.height, sum(
+                item.get_preferred_height().natural_height for item in rows
+            ))
+            for item in rows:
+                self.assertTrue(item.get_mapped())
+                row = item.get_allocation()
+                self.assertGreater(row.height, 1)
+                self.assertGreaterEqual(allocated.height, row.y + row.height)
+                self.assertGreaterEqual(row.width, item.get_preferred_width().minimum_width)
+
+        self.tray._rebuild_renderer_menu((), "", True)
+        open_main()
+        open_submenu()
+        assert_rows_visible(["Searching for DLNA devices..."])
+        entries = (
+            ("Living room renderer with a longer device name", "http://a.test"),
+            ("Bedroom renderer", "http://b.test"),
+        )
+        self.tray._rebuild_renderer_menu(entries, "http://b.test", False)
+        assert_rows_visible([name for name, _ in entries])
+        self.tray._rebuild_renderer_menu((), "", False)
+        assert_rows_visible(["No DLNA devices found"])
+        self.tray.renderer_menu.popdown()
+        self.tray.menu.popdown()
+        self.settle_layout()
+        self.tray._rebuild_renderer_menu(entries, "", False)
+        open_main()
+        open_submenu()
+        assert_rows_visible([name for name, _ in entries])
+        self.tray.renderer_menu.popdown()
+        self.tray.menu.popdown()
+        self.tray.engine.select_renderer.assert_not_called()
+
+
+class TrayUiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        initialized, _ = app.Gtk.init_check([])
+        if not initialized:
+            raise unittest.SkipTest("GTK display unavailable")
+
+    def setUp(self):
+        # Real menu widgets with isolated tray backends and no running engine.
+        for patcher in (
+            patch.object(app, "Engine"),
+            patch.object(app, "XApp"),
+            patch.object(app.AyatanaAppIndicator3.Indicator, "new"),
+            patch.object(app.GLibUnix, "signal_add"),
+            patch.object(app, "autostart_enabled", return_value=False),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.tray = app.TrayApp()
+        self.addCleanup(self.tray.menu.destroy)
+        self.addCleanup(self.tray.control_menu.destroy)
+        self.tray.engine.reset_mock()
+        self.state = app.UiState(
+            mode="auto", use_default_sink=True, renderer="Living room",
+            status="Idle", renderer_location="http://renderer.test",
+            renderers=(("Living room", "http://renderer.test"),),
+        )
+
+    def test_state_burst_applies_only_latest_snapshot(self):
+        with patch.object(app.GLib, "idle_add", wraps=app.GLib.idle_add) as idle, \
+                patch.object(self.tray, "_apply_state", wraps=self.tray._apply_state) as apply:
+            for index in range(100):
+                latest = replace(self.state, detail=f"Track {index}")
+                self.tray._on_engine_state_threadsafe(latest)
+            self.assertEqual(idle.call_count, 1)
+            RendererMenuTests.settle_layout()
+            apply.assert_called_once_with(latest)
+        self.assertEqual(self.tray.compact_detail_item.get_label(), "Track 99")
+
+    def test_search_status_does_not_rebuild_populated_menu(self):
+        self.tray._apply_state(self.state)
+        menu = self.tray.renderer_menu
+        changed_label = Mock()
+        self.tray.detail_item.connect("notify::label", changed_label)
+        self.tray._apply_state(replace(self.state, searching=True))
+        self.assertIs(self.tray.renderer_menu, menu)
+        self.assertFalse(self.tray.rediscover_item.get_sensitive())
+        changed_label.assert_not_called()
+        self.tray.engine.select_renderer.assert_not_called()
+
+    def test_duplicate_state_does_not_touch_widgets(self):
+        self.tray._apply_state(self.state)
+        changed = Mock()
+        self.tray.status_item.connect("notify", changed)
+        self.tray.detail_item.connect("notify", changed)
+        self.tray.properties_item.connect("notify", changed)
+        self.tray.indicator.reset_mock()
+        self.tray._apply_state(self.state)
+        changed.assert_not_called()
+        self.tray.indicator.set_title.assert_not_called()
+
+    def test_audio_properties_row_and_clean_auto_stop_item(self):
+        self.tray._apply_state(replace(
+            self.state, detail="Track — Artist", audio_properties="FLAC · 44.1 kHz · 16-bit · 956 kbps",
+        ))
+        expected = "FLAC · 44.1 kHz · 16-bit · 956 kbps"
+        self.assertEqual(self.tray.properties_item.get_label(), expected)
+        self.assertEqual(self.tray.compact_properties_item.get_label(), expected)
+        self.assertEqual(self.tray.properties_item.get_tooltip_text(), expected)
+        self.assertEqual(self.tray.compact_properties_item.get_tooltip_text(), expected)
+        self.assertIn(expected, self.tray._tooltip)
+        children = self.tray.manual_auto_item.get_child().get_children()
+        self.assertEqual(len(children), 1)
+        self.assertIsInstance(children[0], app.Gtk.Label)
+        self.assertEqual(children[0].get_label(), "Auto-stop manual cast")
+
+    def test_legacy_first_click_opens_unmapped_controls(self):
+        self.assertFalse(self.tray.control_menu.get_mapped())
+        with patch.object(self.tray.control_menu, "get_visible", return_value=True), \
+                patch.object(self.tray.control_menu, "popup") as popup:
+            self.tray._on_status_activate(Mock())
+        popup.assert_called_once()
+
+    def test_full_menu_hide_closes_all_submenus(self):
+        cast_menu = self.tray.cast_menu_item.get_submenu()
+        settings_menu = self.tray.settings_menu_item.get_submenu()
+        with patch.object(self.tray.renderer_menu, "get_mapped", return_value=True), \
+                patch.object(self.tray.renderer_menu, "popdown") as renderer_popdown, \
+                patch.object(cast_menu, "get_mapped", return_value=True), \
+                patch.object(cast_menu, "popdown") as cast_popdown, \
+                patch.object(settings_menu, "get_mapped", return_value=True), \
+                patch.object(settings_menu, "popdown") as settings_popdown:
+            self.tray._on_full_menu_hide()
+        renderer_popdown.assert_called_once()
+        cast_popdown.assert_called_once()
+        settings_popdown.assert_called_once()
+
+    def test_xapp_button_switches_menus_before_default_handler(self):
+        with patch.object(self.tray, "_close_submenus") as close_submenus, \
+                patch.object(self.tray.menu, "popdown") as full_popdown, \
+                patch.object(self.tray.control_menu, "popdown") as compact_popdown:
+            self.tray._on_xapp_button(None, 0, 0, 1, 0, 0)
+            full_popdown.assert_called_once()
+            compact_popdown.assert_not_called()
+            close_submenus.assert_called_with(self.tray.menu)
+        with patch.object(self.tray, "_close_submenus") as close_submenus, \
+                patch.object(self.tray.menu, "popdown") as full_popdown, \
+                patch.object(self.tray.control_menu, "popdown") as compact_popdown:
+            self.tray._on_xapp_button(None, 0, 0, 3, 0, 0)
+            compact_popdown.assert_called_once()
+            full_popdown.assert_not_called()
+            self.assertEqual(
+                {id(call.args[0]) for call in close_submenus.call_args_list},
+                {id(self.tray.menu), id(self.tray.control_menu)},
+            )
+        with patch.object(self.tray.control_menu, "popdown") as compact_popdown, \
+                patch.object(self.tray.menu, "popdown") as full_popdown:
+            self.tray._on_xapp_button(None, 0, 0, 2, 0, 0)
+            compact_popdown.assert_not_called()
+            full_popdown.assert_not_called()
+
+    def test_menu_task_failure_restores_action(self):
+        dialog = Mock()
+        with patch.object(app.Gtk, "MessageDialog", return_value=dialog):
+            self.tray._run_menu_task(
+                self.tray.cast_folder_item, "Scanning folder…",
+                Mock(side_effect=OSError("Folder unavailable")), Mock(), "Could not read folder",
+            )
+            self.assertFalse(self.tray.cast_folder_item.get_sensitive())
+            RendererMenuTests.settle_layout()
+        self.assertTrue(self.tray.cast_folder_item.get_sensitive())
+        self.assertEqual(self.tray.cast_folder_item.get_label(), "Cast audio folder…")
+        dialog.format_secondary_text.assert_called_once_with("Folder unavailable")
+
+    def test_open_playback_headers_keep_their_geometry(self):
+        if app.Gdk.Display.get_default().__gtype__.name == "GdkWaylandDisplay":
+            self.skipTest("Synthetic popup events require X11; run with GDK_BACKEND=x11")
+        window = app.Gtk.Window(title="Playback menu regression check")
+        button = app.Gtk.Button(label="Menu")
+        window.add(button)
+        self.addCleanup(window.destroy)
+        window.show_all()
+        RendererMenuTests.settle_layout()
+        event = app.Gdk.Event.new(app.Gdk.EventType.BUTTON_PRESS)
+        event.window = button.get_window()
+        event.button = 3
+        event.time = app.Gdk.CURRENT_TIME
+        event.set_device(window.get_display().get_default_seat().get_pointer())
+        for menu in (self.tray.control_menu, self.tray.menu):
+            with self.subTest(menu=menu):
+                self.tray._apply_state(self.state)
+                menu.popup_at_widget(
+                    button, app.Gdk.Gravity.SOUTH_WEST, app.Gdk.Gravity.NORTH_WEST, event
+                )
+                RendererMenuTests.settle_layout()
+                self.assertTrue(menu.get_mapped())
+                before = menu.get_allocation()
+                detail = ("Very long title — artist " * 20) + "\nAlbum"
+                self.tray._apply_state(replace(
+                    self.state, detail=detail, manual_playing=True,
+                    manual_active=True, manual_paused=True,
+                ))
+                RendererMenuTests.settle_layout()
+                after = menu.get_allocation()
+                self.assertEqual((before.width, before.height), (after.width, after.height))
+                self.assertEqual(self.tray.compact_detail_item.get_tooltip_text(), detail)
+                self.assertNotIn("\n", self.tray.compact_detail_item.get_label())
+                self.assertEqual(self.tray.compact_status_item.get_label(), "Paused · Bit-perfect file")
+                for item in menu.get_children():
+                    if item.get_visible():
+                        row = item.get_allocation()
+                        self.assertTrue(item.get_mapped())
+                        self.assertLessEqual(row.y + row.height, after.height)
+                menu.popdown()
+        self.tray.engine.select_renderer.assert_not_called()
+
+
+class XAppIntegrationTests(unittest.TestCase):
+    def test_native_left_right_menu_handoff(self):
+        if (app.XApp is None or not os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+                or os.environ.get("BITPERFECT_XAPP_INTEGRATION") != "1"):
+            self.skipTest(
+                "Set BITPERFECT_XAPP_INTEGRATION=1 with a desktop session "
+                "to run the native XApp popup probe"
+            )
+        environment = dict(os.environ)
+        if environment.get("WAYLAND_DISPLAY"):
+            # Unit geometry tests use XWayland, but this bug affected native Wayland.
+            environment["GDK_BACKEND"] = "wayland"
+        try:
+            result = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("xapp_menu_probe.py"))],
+                env=environment, capture_output=True, text=True, timeout=8,
+            )
+        except subprocess.TimeoutExpired as exc:
+            self.fail(f"XApp popup froze:\n{exc.stdout!r}\n{exc.stderr!r}")
+        if result.returncode == 77:
+            self.skipTest("A display and native XApp tray host are required")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

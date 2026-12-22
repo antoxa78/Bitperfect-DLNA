@@ -1,0 +1,258 @@
+# Bitperfect DLNA
+
+Desktop-side tools for casting audio from a Linux PC to a UPnP/DLNA
+MediaRenderer, including bit-perfect direct casting of local files and
+MPRIS streams to the built-in DLNA renderer in
+[Bitperfect Player](https://github.com/antoxa78/BitperfectPlayer) on an
+Nvidia Shield / Android TV.
+
+## Requirements
+
+* Python 3 (>= 3.9) with PyGObject and GTK 3 bindings:
+  `python3-gi`, `gir1.2-glib-2.0`, `gir1.2-gtk-3.0`,
+  `gir1.2-gdkpixbuf-2.0`, `gir1.2-pango-1.0`, and
+  `gir1.2-ayatanaappindicator3-0.1`.
+* `gir1.2-xapp-1.0` for separate left/right-click menus on Cinnamon/XApp hosts.
+* `pactl` (`pulseaudio-utils`) for audio routing and compatibility streaming
+  (works with PulseAudio or PipeWire-Pulse).
+* `ffmpeg` (including `ffprobe`) built with PulseAudio input and FLAC/Opus
+  encoders for compatibility streaming, local-file metadata, and audio
+  properties.
+* `libnotify-bin` for desktop notifications (`notify-send`).
+* A DLNA MediaRenderer on the same network — for example Bitperfect Player
+  with Settings → **DLNA Renderer** enabled (HTTP port `49494`).
+
+On Debian, Ubuntu, and Linux Mint the required packages can be installed with:
+
+```bash
+sudo apt install python3 python3-gi gir1.2-glib-2.0 gir1.2-gtk-3.0 \
+  gir1.2-gdkpixbuf-2.0 gir1.2-pango-1.0 gir1.2-ayatanaappindicator3-0.1 \
+  gir1.2-xapp-1.0 pulseaudio-utils ffmpeg libnotify-bin
+```
+
+For bit-perfect output, the renderer must receive the original file/stream
+bytes with its volume at 100 / unmuted. On the Shield this also requires a
+USB DAC and Settings → **Audio Output** set to **Bit-perfect (USB driver)**;
+check the Now Playing screen for the actual sample rate and bit depth.
+Transcoding, mixing or digital volume changes break bit-perfect playback.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `bitperfect_dlna.py` | GTK3 tray app and unified engine (MPRIS direct casting, manual files, PulseAudio compatibility fallback) |
+| `dlna_cast_file.py` | Cast one local file or stream URL directly to a renderer (original bytes, Range server) |
+| `dlna_cast_state.py` | Small shared state file used to coordinate manual casts with bridges |
+| `dlna_pulse_cast.py` | Shared DLNA discovery/SOAP helpers and PulseAudio/PipeWire live streaming |
+| `fooyin_dlna_bridge.py` | Standalone fooyin MPRIS → DLNA direct-cast bridge (legacy; the tray app supersedes it) |
+
+## Casting a local file directly (no PulseAudio, original bytes)
+
+`dlna_cast_file.py` sends a file straight to the renderer without mixing or
+transcoding, which is the path to use for bit-perfect playback:
+
+```bash
+python3 dlna_cast_file.py ~/Music/album/01.flac
+```
+
+It starts a temporary HTTP server on the laptop (with Range support for
+seeking), discovers the renderer via SSDP (or pass `--location
+http://<renderer-ip>:49494/device.xml`), sends the file URL and metadata, sets
+the renderer's volume to 100 / unmuted, and exits when playback ends or on
+Ctrl+C. FLAC, WAV, MP3, AAC, OGG/Opus, APE, WavPack and DSF/DFF are served
+with their original extension and MIME type. It also accepts `http(s)` stream
+URLs and `file:` URIs.
+
+A GUI alternative is a UPnP media server (`rygel`, sharing `~/Music`) plus a
+DLNA control point (`gupnp-av-cp`, BubbleUPnP, etc.) selecting the player as
+the renderer; the server then hands the renderer the original file URL.
+
+## GTK tray app (unified)
+
+`bitperfect_dlna.py` is a GTK3 tray application (XApp, legacy status icon,
+or Ayatana AppIndicator) that
+unifies the player bridges, direct file casting and system-audio fallback:
+
+* **Mode → Auto**: if an MPRIS player is playing (Rust Radio, fooyin,
+  DeaDBeeF, VLC, Strawberry, ...), its original file/stream is cast
+  bit-perfectly; otherwise audio sent to the virtual
+  **Bitperfect_DLNA_Compat** PulseAudio sink is streamed as a live
+  compatibility stream (not bit-perfect).
+* **Compatibility stream**: choose FLAC (lossless) or Opus, and the Opus
+  bitrate (96–320 kbps); changes restart an active compatibility stream.
+* **Auto-stop manual cast**: release a manually cast file automatically when
+  the renderer reports playback finished (disable to keep the cast active
+  until **Stop cast**).
+* **System integration** submenu: toggle **Desktop notifications** (renderer
+  connected/disconnected, manual cast started), **Restore previous output on
+  quit**, choose a **Startup delay** (0–30 s, useful for autostart before the
+  network/PulseAudio is ready), and pick the **Tray icon** style (bundled
+  scalable SVG icons in `icons/`).
+* **Mode → Bit-perfect only**: only MPRIS players and manual file casts.
+* **Mode → System audio only**: everything through the PulseAudio sink.
+* **Cast** submenu: **Cast audio files…** (one or more files, queued
+  sequentially), **Cast audio folder…** (recursively queues all supported
+  audio files, naturally sorted), and **Auto-stop manual cast**. Folder scans
+  run in the background with a **Scanning folder…** indicator. The file chooser
+  includes supported extensions in both uppercase and lowercase.
+* **Left-click controls**: on XApp/Cinnamon and legacy system tray desktops,
+  left click opens a compact popup with only the current audio info and
+  Pause/Resume, Previous track, Next track, Stop cast; right click opens the
+  full menu. On AppIndicator-only desktops the full menu opens on left click
+  with the same info/controls at the top.
+  Track information appears above the playback status; long titles are
+  ellipsized to keep the popup steady, with full text in tooltips. A playback
+  properties row shows codec, sample rate, bit depth, and bitrate when
+  available (for local files via `ffprobe`, and for the compatibility stream).
+  The tray tooltip also shows playback status, track information, audio
+  properties, and the current device.
+* **Renderer** submenu: lists every discovered DLNA renderer plus remembered
+  devices so another one can be selected; the choice is remembered in
+  settings and displayed in the parent menu row. Device tooltips include
+  the full name and description URL.
+* **Settings** submenu: groups **Mode**, **Compatibility stream** (FLAC/Opus
+  and Opus bitrate), **Discovery** (SSDP/cached/manual method, scan timeout,
+  retry interval, manual URL, remembered renderers), **System integration**
+  (notifications, restore output, startup delay, tray icon), **Use as system
+  default output**, and **Start automatically on login**.
+* **Rediscover renderer**, **Open log file**, **About** (version, license),
+  **Quit**.
+
+```bash
+python3 bitperfect_dlna.py            # GTK tray
+python3 bitperfect_dlna.py --no-tray  # engine only (debugging)
+```
+
+For MPRIS players that omit `xesam:url` — notably Rust Radio — the tray app
+falls back to matching the current station name against Rust Radio's saved
+stations in `~/.config/RustRadioGTK/saved_data.json`.
+
+Settings live in `~/.config/bitperfect-dlna/settings.json`; logs in
+`~/.local/state/bitperfect-dlna/app.log`. The tray app replaces the older
+`fooyin-dlna-bridge.service` and `pa-dlna.service` paths; do not run those
+services at the same time as the tray app. It creates two PulseAudio sinks:
+`bitperfect_dlna` (description `Bitperfect_DLNA_Compat`, the compatibility
+output) and `bitperfect_dlna_silent` (internal sink for MPRIS players; ignore
+it in sound settings). MPRIS players are routed to the silent sink
+automatically; all other apps go to the compatibility sink.
+
+Autostart can be toggled from the tray menu (**Start automatically on
+login**), which writes `~/.config/autostart/bitperfect-dlna.desktop`. An
+application-menu entry can be installed separately with:
+
+```ini
+# ~/.local/share/applications/bitperfect-dlna.desktop
+[Desktop Entry]
+Type=Application
+Name=Bitperfect DLNA
+Comment=Cast bit-perfect audio from this PC to a DLNA renderer
+Exec=/usr/bin/python3 /path/to/Bitperfect-DLNA/bitperfect_dlna.py
+Icon=audio-speakers
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+```
+
+## Fooyin bridge (automatic bit-perfect casting)
+
+`fooyin_dlna_bridge.py` follows fooyin through MPRIS
+(`org.mpris.MediaPlayer2.fooyin`): fooyin keeps its library/queue/controls but
+its own audio output is swallowed by a silent PulseAudio sink, while each
+played local file is served byte-for-byte to the renderer (internet-radio
+entries are passed through as their original stream URL). Play/pause/resume,
+track changes, metadata updates and seeks are forwarded; the renderer volume
+is kept at 100/unmuted.
+
+```bash
+python3 fooyin_dlna_bridge.py
+```
+
+For autostart, a user service can run:
+
+```ini
+[Unit]
+Description=Fooyin MPRIS to bit-perfect DLNA direct-cast bridge
+After=pipewire-pulse.service
+
+[Service]
+Type=simple
+Environment=PULSE_SERVER=unix:%t/pulse/native
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+ExecStart=/usr/bin/python3 /path/to/Bitperfect-DLNA/fooyin_dlna_bridge.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+Fooyin's Run Services plugin can also launch
+`python3 /path/to/Bitperfect-DLNA/dlna_cast_file.py "%filepath%"` for a single
+selected track; the script accepts local files, file URIs and http(s) stream
+URLs (including fooyin's `file:https://…` radio entries).
+
+## Casting laptop/app audio from PulseAudio
+
+`dlna_pulse_cast.py` forwards all PulseAudio/PipeWire output (browser, music
+apps, system sounds) to the DLNA renderer as a live stream:
+
+```bash
+python3 dlna_pulse_cast.py --also-local
+```
+
+It creates a virtual sink (`dlna_cast`), switches the default output to it
+(or a combined sink with `--also-local` so the laptop speakers keep playing),
+moves already-playing app streams into it, discovers the renderer over SSDP
+and streams the sink's monitor source as lossless Ogg FLAC over HTTP. Use
+`--codec opus --bitrate 192k` for lower bandwidth, `--no-switch-default` to
+only create the sink and route apps manually, or `--location
+http://<renderer-ip>:49494/device.xml` if SSDP discovery is blocked. Ctrl+C
+stops casting and restores the previous default sink.
+
+DLNA volume and mute are applied digitally by the player. The output is
+bit-perfect only at volume 100 / unmuted, so keep the controller's volume at
+maximum if you want an untouched signal.
+
+## Packaging (Debian/Ubuntu/Mint)
+
+Build the versioned `.deb` package (version is read from
+`debian/changelog` and checked against `APP_VERSION`):
+
+```bash
+make deb
+# or: ./packaging/build-deb.sh
+```
+
+The package is written to `dist/bitperfect-dlna_1.0.0_all.deb` and declares
+the runtime dependencies listed under Requirements, including `gir1.2-xapp-1.0`,
+`pulseaudio-utils`, `ffmpeg`, and `libnotify-bin`. Install it with:
+
+```bash
+sudo apt install ./dist/bitperfect-dlna_1.0.0_all.deb
+```
+
+Installed commands:
+
+* `bitperfect-dlna` — GTK tray application
+* `bitperfect-dlna-cast-file` — direct file/stream casting
+* `bitperfect-dlna-pulse-cast` — PulseAudio/PipeWire system-audio casting
+* `bitperfect-dlna-fooyin-bridge` — legacy fooyin MPRIS bridge
+
+## Regression checks
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Tests use mocked discovery/playback and temporary GTK widgets; they do not
+change audio routing or saved settings. GTK tests skip when no display is
+available. Popup geometry tests need X11/XWayland for synthetic input:
+
+```bash
+GDK_BACKEND=x11 python3 -m unittest discover -s tests -v
+```
+
+The optional native XApp left/right popup probe uses the live desktop tray:
+
+```bash
+BITPERFECT_XAPP_INTEGRATION=1 python3 -m unittest tests.test_regressions.XAppIntegrationTests -v
+```

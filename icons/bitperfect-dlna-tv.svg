@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="tvScreen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4FC3F7"/>
+      <stop offset="1" stop-color="#283593"/>
+    </linearGradient>
+    <linearGradient id="tvFrame" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#455A64"/>
+      <stop offset="1" stop-color="#1C313A"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="10" width="54" height="36" rx="9" fill="url(#tvFrame)"/>
+  <rect x="9" y="14" width="46" height="28" rx="5" fill="url(#tvScreen)"/>
+  <rect x="11" y="16" width="42" height="12" rx="4" fill="#FFFFFF" opacity="0.18"/>
+  <path d="M29 21.5v13a1.8 1.8 0 0 0 2.7 1.5l10.4-6.5a1.8 1.8 0 0 0 0-3L31.7 20A1.8 1.8 0 0 0 29 21.5z" fill="#FFFFFF" opacity="0.92"/>
+  <path d="M24 53h16" stroke="url(#tvFrame)" stroke-width="5" stroke-linecap="round"/>
+  <path d="M32 46v7" stroke="url(#tvFrame)" stroke-width="5" stroke-linecap="round"/>
+</svg>

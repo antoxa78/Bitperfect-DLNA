@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Bitperfect DLNA
+Comment=Cast bit-perfect audio from this PC to a DLNA renderer
+Exec=/usr/bin/bitperfect-dlna
+Icon=bitperfect-dlna-speakers
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=DLNA;UPnP;MediaRenderer;Cast;Audio;Bit-perfect;
+StartupNotify=false

@@ -1,0 +1,3446 @@
+#!/usr/bin/env python3
+"""Bitperfect DLNA - GTK3 tray app for casting PC audio to a DLNA renderer.
+
+Modes:
+  * auto       - any playing MPRIS player is cast bit-perfectly from its
+                 original file/stream URL; otherwise audio routed to the
+                 virtual "Bitperfect_DLNA_Compat" PulseAudio sink is streamed
+                 as a live (non-bit-perfect) compatibility stream.
+  * bitperfect - MPRIS players and manual file casts only.
+  * system     - compatibility sink only (all audio through PulseAudio).
+
+The tray menu also offers a one-off file cast, renderer rediscovery, toggling
+the compatibility sink as the system default output, autostart on login,
+an About dialog, and quitting.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import logging
+import logging.handlers
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+gi.require_version("GLibUnix", "2.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("AyatanaAppIndicator3", "0.1")
+from gi.repository import AyatanaAppIndicator3, Gdk, GdkPixbuf, Gio, GLib, GLibUnix, Gtk, Pango
+
+try:
+    gi.require_version("XApp", "1.0")
+    from gi.repository import XApp
+except Exception:
+    XApp = None
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dlna_cast_file as direct  # noqa: E402
+import dlna_cast_state as cast_state  # noqa: E402
+import dlna_pulse_cast as core  # noqa: E402
+from fooyin_dlna_bridge import (  # noqa: E402
+    format_seek_target,
+    guess_url_mime,
+    normalize_track_url,
+)
+
+APP_ID = "bitperfect-dlna"
+APP_NAME = "Bitperfect DLNA"
+APP_VERSION = "1.0.0"
+LOG = logging.getLogger("bitperfect-dlna")
+
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+CONFIG_DIR = CONFIG_HOME / APP_ID
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / APP_ID
+LOG_FILE = STATE_DIR / "app.log"
+SETTINGS_FILE = CONFIG_DIR / "settings.json"
+AUTOSTART_FILE = CONFIG_HOME / "autostart" / f"{APP_ID}.desktop"
+
+COMPAT_SINK = "bitperfect_dlna"
+COMPAT_DESC = "Bitperfect_DLNA_Compat"
+SILENT_SINK = "bitperfect_dlna_silent"
+SILENT_DESC = "Bitperfect_DLNA_Silent"
+
+MODES = (
+    ("auto", "Auto — bit-perfect first, system fallback"),
+    ("bitperfect", "Bit-perfect only (MPRIS + files)"),
+    ("system", "System audio only (compatibility)"),
+)
+
+PREFERRED_PLAYERS = ("fooyin", "deadbeef", "strawberry", "rhythmbox", "vlc", "audacious")
+MPRIS_PREFIX = "org.mpris.MediaPlayer2."
+MPRIS_PATH = "/org/mpris/MediaPlayer2"
+PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
+
+COMPAT_CODECS = (
+    ("flac", "FLAC (lossless)"),
+    ("opus", "Opus (lossy)"),
+)
+COMPAT_BITRATES = ("96k", "128k", "192k", "256k", "320k")
+
+DISCOVERY_METHODS = (
+    ("ssdp", "SSDP only"),
+    ("cached_first", "Cached renderer first"),
+    ("manual", "Manual renderer URL"),
+)
+DISCOVERY_TIMEOUTS = (1.0, 1.5, 2.0, 3.0, 5.0)
+DISCOVERY_RETRY_INTERVALS = (2.0, 5.0, 10.0, 30.0, 60.0)
+
+STARTUP_DELAYS = (0.0, 3.0, 5.0, 10.0, 20.0, 30.0)
+TRAY_ICONS = (
+    ("audio-speakers", "Speakers"),
+    ("multimedia-player", "Media player"),
+    ("video-display", "TV / display"),
+    ("audio-x-generic", "Audio"),
+)
+TRAY_ICON_FILES = {
+    "audio-speakers": "bitperfect-dlna-speakers",
+    "multimedia-player": "bitperfect-dlna-player",
+    "video-display": "bitperfect-dlna-tv",
+    "audio-x-generic": "bitperfect-dlna-audio",
+}
+ICON_DIR = Path(__file__).resolve().parent / "icons"
+
+
+# ── Settings ──────────────────────────────────────────────────────────────────
+
+DEFAULT_SETTINGS = {
+    "mode": "auto",
+    "use_default_sink": True,
+    "previous_default_sink": None,
+    "renderer_location": None,
+    "renderer_udn": None,
+    "compat_codec": "flac",
+    "compat_bitrate": "192k",
+    "manual_auto_stop": True,
+    "discovery_method": "ssdp",
+    "discovery_timeout": 1.5,
+    "discovery_retry_interval": 5.0,
+    "manual_renderer_url": "",
+    "remembered_renderers": [],
+    "notifications": True,
+    "restore_default_sink_on_quit": True,
+    "startup_delay": 0.0,
+    "tray_icon": "audio-speakers",
+}
+
+
+def renderer_to_dict(renderer: core.Renderer) -> dict:
+    return {
+        "name": renderer.friendly_name,
+        "location": renderer.location,
+        "udn": renderer.udn,
+        "avtransport_control": renderer.avtransport_control,
+        "avtransport_type": renderer.avtransport_type,
+        "rendering_control": renderer.rendering_control,
+        "rendering_control_type": renderer.rendering_control_type,
+    }
+
+
+def renderer_from_dict(data) -> Optional[core.Renderer]:
+    if not isinstance(data, dict):
+        return None
+    location = data.get("location")
+    name = data.get("name")
+    avtransport_control = data.get("avtransport_control")
+    avtransport_type = data.get("avtransport_type")
+    if not all(isinstance(v, str) and v for v in (
+        location, name, avtransport_control, avtransport_type
+    )):
+        return None
+    rendering_control = data.get("rendering_control")
+    rendering_control_type = data.get("rendering_control_type")
+    return core.Renderer(
+        location=location,
+        friendly_name=name,
+        udn=str(data.get("udn") or ""),
+        avtransport_control=avtransport_control,
+        avtransport_type=avtransport_type,
+        rendering_control=(
+            rendering_control if isinstance(rendering_control, str) and rendering_control else None
+        ),
+        rendering_control_type=(
+            rendering_control_type
+            if isinstance(rendering_control_type, str) and rendering_control_type
+            else None
+        ),
+    )
+
+
+def load_settings() -> dict:
+    settings = dict(DEFAULT_SETTINGS)
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            settings.update(data)
+    except Exception:
+        pass
+    if settings.get("mode") not in {m for m, _ in MODES}:
+        settings["mode"] = "auto"
+    settings["use_default_sink"] = bool(settings.get("use_default_sink", True))
+    if settings.get("compat_codec") not in {c for c, _ in COMPAT_CODECS}:
+        settings["compat_codec"] = "flac"
+    if settings.get("compat_bitrate") not in COMPAT_BITRATES:
+        settings["compat_bitrate"] = "192k"
+    settings.pop("mpris_priority", None)
+    settings["manual_auto_stop"] = bool(settings.get("manual_auto_stop", True))
+    settings["notifications"] = bool(settings.get("notifications", True))
+    settings["restore_default_sink_on_quit"] = bool(
+        settings.get("restore_default_sink_on_quit", True)
+    )
+    try:
+        startup_delay = float(settings.get("startup_delay", 0.0))
+    except (TypeError, ValueError):
+        startup_delay = 0.0
+    if not (0.0 <= startup_delay <= 120.0):
+        startup_delay = 0.0
+    settings["startup_delay"] = startup_delay
+    if settings.get("tray_icon") not in {i for i, _ in TRAY_ICONS}:
+        settings["tray_icon"] = "audio-speakers"
+    if settings.get("discovery_method") not in {m for m, _ in DISCOVERY_METHODS}:
+        settings["discovery_method"] = "ssdp"
+    try:
+        timeout = float(settings.get("discovery_timeout", 1.5))
+    except (TypeError, ValueError):
+        timeout = 1.5
+    if not (0.2 <= timeout <= 60.0):
+        timeout = 1.5
+    settings["discovery_timeout"] = timeout
+    try:
+        retry = float(settings.get("discovery_retry_interval", 5.0))
+    except (TypeError, ValueError):
+        retry = 5.0
+    if not (1.0 <= retry <= 3600.0):
+        retry = 5.0
+    settings["discovery_retry_interval"] = retry
+    manual_url = settings.get("manual_renderer_url")
+    settings["manual_renderer_url"] = manual_url.strip() if isinstance(manual_url, str) else ""
+    remembered = []
+    raw_remembered = settings.get("remembered_renderers")
+    if isinstance(raw_remembered, list):
+        for item in raw_remembered:
+            parsed = renderer_from_dict(item)
+            if parsed is not None:
+                remembered.append(renderer_to_dict(parsed))
+    settings["remembered_renderers"] = remembered
+    return settings
+
+
+def save_settings(settings: dict) -> None:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = SETTINGS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+        tmp.replace(SETTINGS_FILE)
+    except Exception as exc:
+        LOG.debug("Could not save settings: %s", exc)
+
+
+# ── Autostart ─────────────────────────────────────────────────────────────────
+
+def _desktop_exec_arg(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("`", "\\`")
+        .replace("$", "\\$")
+    )
+    return f'"{escaped}"'
+
+
+def autostart_command() -> str:
+    python = sys.executable or "/usr/bin/python3"
+    script = Path(__file__).resolve()
+    return f"{_desktop_exec_arg(python)} {_desktop_exec_arg(str(script))}"
+
+
+def autostart_enabled() -> bool:
+    return AUTOSTART_FILE.is_file()
+
+
+def set_autostart(enabled: bool) -> bool:
+    """Enable or disable autostart on login. Returns True on success."""
+    try:
+        if enabled:
+            AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
+            content = "\n".join([
+                "[Desktop Entry]",
+                "Type=Application",
+                f"Name={APP_NAME}",
+                "Comment=Cast bit-perfect audio from this PC to a DLNA renderer",
+                f"Exec={autostart_command()}",
+                "Icon=audio-speakers",
+                "Terminal=false",
+                "Categories=AudioVideo;Audio;Player;",
+                "X-GNOME-Autostart-enabled=true",
+                "",
+            ])
+            tmp = AUTOSTART_FILE.with_suffix(".tmp")
+            tmp.write_text(content, encoding="utf-8")
+            tmp.replace(AUTOSTART_FILE)
+            LOG.info("Autostart enabled: %s", AUTOSTART_FILE)
+        elif AUTOSTART_FILE.exists():
+            AUTOSTART_FILE.unlink()
+            LOG.info("Autostart disabled")
+        return True
+    except Exception as exc:
+        LOG.warning("Could not change autostart: %s", exc)
+        return False
+
+
+_RUST_RADIO_URL_CACHE: Dict[str, object] = {"mtime": None, "map": {}}
+
+
+def rustradio_station_urls() -> Dict[str, str]:
+    """Map station names to stream URLs from Rust Radio's saved stations.
+
+    Rust Radio's MPRIS metadata currently omits xesam:url, so direct-cast
+    bridges cannot see the stream URL. Its saved_data.json still knows every
+    favorite/recent/playlist station by name and URL; use that as a fallback.
+    """
+    path = Path.home() / ".config" / "RustRadioGTK" / "saved_data.json"
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        return {}
+    if _RUST_RADIO_URL_CACHE.get("mtime") == mtime:
+        return _RUST_RADIO_URL_CACHE.get("map") or {}  # type: ignore[return-value]
+    mapping: Dict[str, str] = {}
+
+    def add_station(obj: dict) -> None:
+        name = str(obj.get("name") or "").strip().lower()
+        url = str(obj.get("url_resolved") or obj.get("url") or "").strip()
+        if name and (url.startswith("http://") or url.startswith("https://")):
+            mapping.setdefault(name, url)
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            if "name" in node and ("url_resolved" in node or "url" in node):
+                add_station(node)
+            for value in node.values():
+                if isinstance(value, (dict, list)):
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if isinstance(data, dict):
+        for key in ("recent_stations", "favorites", "playlists", "stations"):
+            if key in data:
+                walk(data[key])
+    _RUST_RADIO_URL_CACHE["mtime"] = mtime
+    _RUST_RADIO_URL_CACHE["map"] = mapping
+    return mapping
+
+
+def resolve_missing_mpris_url(player: dict, meta: dict) -> str:
+    """Best-effort URL lookup for MPRIS players that omit xesam:url."""
+    ident = f"{player.get('suffix', '')} {player.get('identity', '')}".lower()
+    ident = re.sub(r"[^a-z0-9]", "", ident)
+    if "rustradio" not in ident:
+        return ""
+    candidates: List[str] = []
+    artist = meta.get("xesam:artist")
+    if isinstance(artist, list):
+        candidates.extend(str(x) for x in artist if str(x).strip())
+    elif artist:
+        candidates.append(str(artist))
+    for key in ("xesam:album", "xesam:title"):
+        value = meta.get(key)
+        if value:
+            candidates.append(str(value))
+    mapping = rustradio_station_urls()
+    for candidate in candidates:
+        url = mapping.get(candidate.strip().lower())
+        if url:
+            return url
+    return ""
+
+
+# ── PulseAudio helpers ────────────────────────────────────────────────────────
+
+class PulseOutputs:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.module_ids: Dict[str, str] = {}
+
+    @staticmethod
+    def pactl(*args: str) -> subprocess.CompletedProcess:
+        try:
+            return subprocess.run(
+                ["pactl", *args], text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
+            )
+        except Exception as exc:
+            LOG.debug("pactl %s failed to run: %s", " ".join(args), exc)
+            return subprocess.CompletedProcess(["pactl", *args], 1, "", str(exc))
+
+    def short_sinks(self) -> List[Tuple[int, str]]:
+        res = self.pactl("list", "short", "sinks")
+        sinks: List[Tuple[int, str]] = []
+        for line in res.stdout.splitlines():
+            parts = [p.strip() for p in line.split("\t")]
+            if len(parts) < 2:
+                parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    sinks.append((int(parts[0]), parts[1]))
+                except ValueError:
+                    pass
+        return sinks
+
+    def sink_index(self, name: str) -> Optional[int]:
+        for index, sink_name in self.short_sinks():
+            if sink_name == name:
+                return index
+        return None
+
+    def _ensure_sink_locked(self, name: str, description: str) -> None:
+        if self.sink_index(name) is not None:
+            return
+        res = self.pactl(
+            "load-module", "module-null-sink",
+            f"sink_name={name}",
+            f"sink_properties=device.description={description}",
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"pactl load-module failed: {res.stderr.strip()}")
+        module_id = res.stdout.strip().splitlines()[0].strip() if res.stdout.strip() else ""
+        if module_id:
+            self.module_ids[name] = module_id
+        LOG.info("Created PulseAudio sink %s (%s)", name, description)
+
+    def ensure_sinks(self) -> None:
+        with self.lock:
+            self._ensure_sink_locked(COMPAT_SINK, COMPAT_DESC)
+            self._ensure_sink_locked(SILENT_SINK, SILENT_DESC)
+
+    def _sink_inputs_locked(self) -> List[dict]:
+        res = self.pactl("list", "sink-inputs")
+        chunks = re.split(r"(?m)^Sink Input #(\d+)\s*$", res.stdout)
+        inputs = []
+        for i in range(1, len(chunks) - 1, 2):
+            input_id = int(chunks[i].strip())
+            block = chunks[i + 1]
+            sink_match = re.search(r"(?m)^\s*Sink:\s*(\d+)", block)
+            app_match = re.search(r'(?m)^\s*application\.name\s*=\s*"([^"]*)"', block)
+            media_match = re.search(r'(?m)^\s*media\.name\s*=\s*"([^"]*)"', block)
+            if not sink_match:
+                continue
+            inputs.append({
+                "id": input_id,
+                "sink_index": int(sink_match.group(1)),
+                "app": app_match.group(1) if app_match else "",
+                "media": media_match.group(1) if media_match else "",
+            })
+        return inputs
+
+    @staticmethod
+    def _is_excluded(app: str) -> bool:
+        low = app.lower()
+        return not low or low.startswith("speech-dispatcher")
+
+    @staticmethod
+    def _norm_app(name: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", name.lower())
+
+    def _is_mpris_app(self, app: str, mpris_names: Set[str]) -> bool:
+        low = app.strip().lower()
+        return low in mpris_names or self._norm_app(low) in mpris_names
+
+    def route_mpris_inputs(self, mpris_names: Set[str], mode: str) -> None:
+        with self.lock:
+            target_name = SILENT_SINK if mode in ("auto", "bitperfect") else COMPAT_SINK
+            target_idx = self.sink_index(target_name)
+            silent_idx = self.sink_index(SILENT_SINK)
+            if target_idx is None:
+                return
+            for inp in self._sink_inputs_locked():
+                app = inp["app"].strip().lower()
+                is_mpris = self._is_mpris_app(app, mpris_names)
+                if not is_mpris and silent_idx is not None and inp["sink_index"] == silent_idx and target_name != SILENT_SINK:
+                    is_mpris = True
+                if not is_mpris:
+                    continue
+                if inp["sink_index"] != target_idx:
+                    self.pactl("move-sink-input", str(inp["id"]), target_name)
+
+    def compat_inputs(self, ignored_names: Set[str]) -> List[dict]:
+        with self.lock:
+            compat_idx = self.sink_index(COMPAT_SINK)
+            if compat_idx is None:
+                return []
+            active = []
+            for inp in self._sink_inputs_locked():
+                if inp["sink_index"] != compat_idx:
+                    continue
+                app = inp["app"].strip().lower()
+                if self._is_excluded(app) or self._is_mpris_app(app, ignored_names):
+                    continue
+                active.append(inp)
+            return active
+
+    def move_other_inputs_to_compat(self, mpris_names: Set[str]) -> None:
+        with self.lock:
+            compat_idx = self.sink_index(COMPAT_SINK)
+            silent_idx = self.sink_index(SILENT_SINK)
+            if compat_idx is None:
+                return
+            for inp in self._sink_inputs_locked():
+                app = inp["app"].strip().lower()
+                if self._is_excluded(app) or self._is_mpris_app(app, mpris_names):
+                    continue
+                if silent_idx is not None and inp["sink_index"] == silent_idx:
+                    continue
+                if inp["sink_index"] != compat_idx:
+                    self.pactl("move-sink-input", str(inp["id"]), COMPAT_SINK)
+
+    def get_default_sink(self) -> Optional[str]:
+        res = self.pactl("get-default-sink")
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip().splitlines()[0].strip()
+        info = self.pactl("info")
+        match = re.search(r"(?m)^Default Sink:\s*(\S+)", info.stdout)
+        return match.group(1) if match else None
+
+    def set_default_sink(self, name: str) -> None:
+        res = self.pactl("set-default-sink", name)
+        if res.returncode != 0:
+            LOG.warning("set-default-sink %s failed: %s", name, res.stderr.strip())
+
+    def fallback_sink(self) -> Optional[str]:
+        ours = {COMPAT_SINK, SILENT_SINK}
+        for _idx, name in self.short_sinks():
+            if name not in ours:
+                return name
+        return None
+
+    def _sink_owner_module(self, name: str) -> Optional[str]:
+        res = self.pactl("list", "sinks")
+        chunks = re.split(r"(?m)^Sink #(\d+)\s*$", res.stdout)
+        for i in range(1, len(chunks) - 1, 2):
+            block = chunks[i + 1]
+            name_match = re.search(r"(?m)^\s*Name:\s*(\S+)", block)
+            if not name_match or name_match.group(1) != name:
+                continue
+            owner = re.search(r"(?m)^\s*Owner Module:\s*(\d+)", block)
+            if owner:
+                return owner.group(1)
+        return None
+
+    def cleanup(self, restore_default: Optional[str]) -> None:
+        with self.lock:
+            try:
+                current = self.get_default_sink()
+                if current in (COMPAT_SINK, SILENT_SINK):
+                    target = restore_default
+                    if target in (COMPAT_SINK, SILENT_SINK, None) or self.sink_index(target or "") is None:
+                        target = self.fallback_sink()
+                    if target:
+                        self.set_default_sink(target)
+                # Move any remaining streams off our virtual sinks before unloading.
+                target = self.fallback_sink()
+                if target:
+                    our_indices = {
+                        self.sink_index(name) for name in (COMPAT_SINK, SILENT_SINK)
+                    }
+                    our_indices.discard(None)
+                    for inp in self._sink_inputs_locked():
+                        if inp["sink_index"] in our_indices:
+                            self.pactl("move-sink-input", str(inp["id"]), target)
+                for name in (COMPAT_SINK, SILENT_SINK):
+                    module = self.module_ids.pop(name, None) or self._sink_owner_module(name)
+                    if module:
+                        self.pactl("unload-module", module)
+            except Exception as exc:
+                LOG.debug("Pulse cleanup error: %s", exc)
+
+
+# ── MPRIS monitor ─────────────────────────────────────────────────────────────
+
+class MprisMonitor:
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.identity_cache: Dict[str, str] = {}
+
+    def _get(self, bus_name: str, interface: str, prop: str):
+        result = self.bus.call_sync(
+            bus_name, MPRIS_PATH,
+            "org.freedesktop.DBus.Properties", "Get",
+            GLib.Variant("(ss)", (interface, prop)),
+            GLib.VariantType("(v)"),
+            Gio.DBusCallFlags.NONE, 600, None,
+        )
+        return result.unpack()[0]
+
+    def poll(self) -> List[dict]:
+        try:
+            names_result = self.bus.call_sync(
+                "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus", "ListNames", None,
+                GLib.VariantType("(as)"), Gio.DBusCallFlags.NONE, 800, None,
+            )
+            names = list(names_result.unpack()[0])
+        except Exception as exc:
+            LOG.debug("D-Bus ListNames failed: %s", exc)
+            return []
+
+        players = []
+        live = set()
+        for bus_name in names:
+            if not bus_name.startswith(MPRIS_PREFIX):
+                continue
+            suffix = bus_name[len(MPRIS_PREFIX):].lower()
+            if suffix in ("playerctld", ""):
+                continue
+            live.add(bus_name)
+            identity = self.identity_cache.get(bus_name)
+            if identity is None:
+                try:
+                    identity = str(self._get(bus_name, "org.mpris.MediaPlayer2", "Identity"))
+                except Exception:
+                    identity = suffix
+                self.identity_cache[bus_name] = identity
+            try:
+                status = str(self._get(bus_name, PLAYER_IFACE, "PlaybackStatus"))
+                metadata = self._get(bus_name, PLAYER_IFACE, "Metadata") or {}
+                position = int(self._get(bus_name, PLAYER_IFACE, "Position") or 0)
+            except Exception:
+                continue
+            players.append({
+                "bus": bus_name,
+                "suffix": suffix,
+                "identity": identity,
+                "status": status,
+                "meta": metadata,
+                "position_us": position,
+            })
+        for name in list(self.identity_cache):
+            if name not in live:
+                self.identity_cache.pop(name, None)
+        return players
+
+
+# ── Engine ────────────────────────────────────────────────────────────────────
+
+def collect_audio_files(folder: Path) -> List[Path]:
+    """Return supported audio files under folder in natural sorted order."""
+    if not folder.is_dir():
+        return []
+
+    def natural_key(path: Path):
+        text = str(path.relative_to(folder)).lower()
+        return [
+            (0, int(part)) if part.isdigit() else (1, part)
+            for part in re.split(r"(\d+)", text)
+        ]
+
+    files = [
+        path for path in folder.rglob("*")
+        if path.is_file() and path.suffix.lower() in direct.MIME_TYPES
+    ]
+    files.sort(key=natural_key)
+    return files
+
+
+def _format_sample_rate(value) -> str:
+    try:
+        hz = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    if hz <= 0:
+        return ""
+    khz = hz / 1000.0
+    if abs(khz - round(khz)) < 1e-9:
+        text = str(int(round(khz)))
+    else:
+        text = f"{khz:.4f}".rstrip("0").rstrip(".")
+    return f"{text} kHz"
+
+
+def format_audio_properties(properties: Optional[dict]) -> str:
+    if not properties:
+        return ""
+    parts: List[str] = []
+    codec = str(properties.get("codec") or "").strip()
+    if codec:
+        parts.append(codec)
+    sample_rate = _format_sample_rate(properties.get("sample_rate"))
+    if sample_rate:
+        parts.append(sample_rate)
+    try:
+        bit_depth = int(properties.get("bit_depth") or 0)
+    except (TypeError, ValueError):
+        bit_depth = 0
+    if bit_depth > 0:
+        parts.append(f"{bit_depth}-bit")
+    try:
+        bitrate_kbps = int(properties.get("bitrate_kbps") or 0)
+    except (TypeError, ValueError):
+        bitrate_kbps = 0
+    if bitrate_kbps > 0:
+        parts.append(f"{bitrate_kbps:,} kbps")
+    return " · ".join(parts)
+
+
+@dataclass(frozen=True)
+class UiState:
+    mode: str
+    use_default_sink: bool
+    renderer: str
+    status: str
+    detail: str = ""
+    audio_properties: str = ""
+    manual_active: bool = False
+    manual_playing: bool = False
+    manual_paused: bool = False
+    manual_has_next: bool = False
+    manual_has_prev: bool = False
+    renderers: Tuple[Tuple[str, str], ...] = ()
+    renderer_location: str = ""
+    searching: bool = False
+    compat_codec: str = "flac"
+    compat_bitrate: str = "192k"
+    manual_auto_stop: bool = True
+    discovery_method: str = "ssdp"
+    discovery_timeout: float = 1.5
+    discovery_retry_interval: float = 5.0
+    manual_renderer_url: str = ""
+    notifications: bool = True
+    restore_default_sink_on_quit: bool = True
+    startup_delay: float = 0.0
+    tray_icon: str = "audio-speakers"
+
+
+class Engine:
+    TICK_SECONDS = 0.35
+
+    def __init__(self, on_state, on_notify=None):
+        self.on_state = on_state
+        self.on_notify = on_notify
+        self.settings = load_settings()
+        self.pulse = PulseOutputs()
+        self.monitor: Optional[MprisMonitor] = None
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._lock = threading.Lock()
+        self._pending_manual: Optional[List[str]] = None
+        self._cancel_manual_request = False
+        self._manual_pause_toggle = False
+        self._manual_next_request = False
+        self._manual_prev_request = False
+        self._default_dirty = False
+        self._rediscover = False
+        self._reset_renderer = False
+        self._compat_restart = False
+        self._pending_renderer_location: Optional[str] = None
+        self._default_initialized = False
+        self._last_state: Optional[UiState] = None
+
+        self.renderer: Optional[core.Renderer] = None
+        self.renderers: List[core.Renderer] = []
+        self.searching = False
+        self.renderer_last_try = 0.0
+        self._last_renderer_error = ""
+
+        # MPRIS bit-perfect cast
+        self.mpris_key: Optional[str] = None
+        self.mpris_url: Optional[str] = None
+        self.mpris_mime: Optional[str] = None
+        self.mpris_meta_key: Optional[tuple] = None
+        self.mpris_server: Optional[direct.FileServer] = None
+        self.mpris_seekable = False
+        self.mpris_grace_until = 0.0
+        self.mpris_pending_seek_us = 0
+        self.mpris_player_bus: Optional[str] = None
+        self.mpris_hist: Optional[dict] = None
+        self._mpris_audio_properties: Dict[str, object] = {}
+
+        # Compatibility system-audio cast
+        self.compat_server: Optional[core.StreamServer] = None
+        self.compat_url: Optional[str] = None
+        self.compat_mime = "audio/flac"
+        self.compat_active = False
+        self.compat_last_input = 0.0
+        self.compat_grace_until = 0.0
+
+        # Manual file cast
+        self.manual_pending: Optional[str] = None
+        self.manual_queue: List[str] = []
+        self.manual_history: List[str] = []
+        self.manual_source: Optional[str] = None
+        self.manual_paused = False
+        self.manual_active = False
+        self.manual_path: Optional[Path] = None
+        self.manual_url: Optional[str] = None
+        self.manual_title = ""
+        self.manual_server: Optional[direct.FileServer] = None
+        self.manual_seen_active = False
+        self.manual_deadline = 0.0
+        self.manual_cancel_requested = False
+        self._manual_audio_properties: Dict[str, object] = {}
+
+        self.status_text = "Starting…"
+        self.status_detail = ""
+        self._legacy_checked = False
+
+    # ── commands (UI thread) ─────────────────────────────────────────────
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="bitperfect-dlna-engine", daemon=True)
+        self._thread.start()
+
+    def stop(self, wait: bool = True) -> None:
+        self._stop.set()
+        self._wake.set()
+        if wait and self._thread is not None:
+            # Discovery may outlast four seconds. Do not let process exit
+            # abandon the worker before its finally block restores audio.
+            self._thread.join()
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in {m for m, _ in MODES}:
+            return
+        with self._lock:
+            if self.settings.get("mode") != mode:
+                self.settings["mode"] = mode
+                save_settings(self.settings)
+                LOG.info("Mode set to %s", mode)
+        self._wake.set()
+
+    def set_use_default_sink(self, enabled: bool) -> None:
+        with self._lock:
+            if self.settings.get("use_default_sink") != enabled:
+                self.settings["use_default_sink"] = enabled
+                save_settings(self.settings)
+                self._default_dirty = True
+                LOG.info("Use as system default output: %s", enabled)
+        self._wake.set()
+
+    def set_compat_codec(self, codec: str) -> None:
+        if codec not in {c for c, _ in COMPAT_CODECS}:
+            return
+        with self._lock:
+            if self.settings.get("compat_codec") != codec:
+                self.settings["compat_codec"] = codec
+                save_settings(self.settings)
+                self._compat_restart = True
+                LOG.info("Compatibility codec set to %s", codec)
+        self._wake.set()
+
+    def set_compat_bitrate(self, bitrate: str) -> None:
+        if bitrate not in COMPAT_BITRATES:
+            return
+        with self._lock:
+            if self.settings.get("compat_bitrate") != bitrate:
+                self.settings["compat_bitrate"] = bitrate
+                save_settings(self.settings)
+                self._compat_restart = True
+                LOG.info("Compatibility bitrate set to %s", bitrate)
+        self._wake.set()
+
+    def set_manual_auto_stop(self, enabled: bool) -> None:
+        with self._lock:
+            if self.settings.get("manual_auto_stop") != enabled:
+                self.settings["manual_auto_stop"] = enabled
+                save_settings(self.settings)
+                LOG.info("Manual cast auto-stop: %s", enabled)
+        self._wake.set()
+
+    def set_discovery_method(self, method: str) -> None:
+        if method not in {m for m, _ in DISCOVERY_METHODS}:
+            return
+        with self._lock:
+            if self.settings.get("discovery_method") != method:
+                self.settings["discovery_method"] = method
+                save_settings(self.settings)
+                LOG.info("Discovery method set to %s", method)
+                self._reset_renderer = True
+        self._wake.set()
+
+    def set_discovery_timeout(self, timeout: float) -> None:
+        try:
+            timeout = float(timeout)
+        except (TypeError, ValueError):
+            return
+        if not (0.2 <= timeout <= 60.0):
+            return
+        with self._lock:
+            if self.settings.get("discovery_timeout") != timeout:
+                self.settings["discovery_timeout"] = timeout
+                save_settings(self.settings)
+                LOG.info("Discovery timeout set to %.2fs", timeout)
+        self._wake.set()
+
+    def set_discovery_retry_interval(self, interval: float) -> None:
+        try:
+            interval = float(interval)
+        except (TypeError, ValueError):
+            return
+        if not (1.0 <= interval <= 3600.0):
+            return
+        with self._lock:
+            if self.settings.get("discovery_retry_interval") != interval:
+                self.settings["discovery_retry_interval"] = interval
+                save_settings(self.settings)
+                LOG.info("Discovery retry interval set to %.2fs", interval)
+        self._wake.set()
+
+    def set_manual_renderer_url(self, url: str) -> None:
+        url = url.strip()
+        with self._lock:
+            changed = self.settings.get("manual_renderer_url") != url
+            if url and self.settings.get("discovery_method") != "manual":
+                changed = True
+            if changed:
+                self.settings["manual_renderer_url"] = url
+                if url:
+                    self.settings["discovery_method"] = "manual"
+                elif self.settings.get("discovery_method") == "manual":
+                    self.settings["discovery_method"] = "ssdp"
+                save_settings(self.settings)
+                self._reset_renderer = True
+                LOG.info("Manual renderer URL set to %r", url)
+        self._wake.set()
+
+    def add_remembered_renderer(self, renderer: core.Renderer) -> None:
+        self._remember_renderer(renderer)
+        with self._lock:
+            self.settings["renderer_location"] = renderer.location
+            self.settings["renderer_udn"] = renderer.udn or None
+            if self.settings.get("discovery_method") == "manual":
+                # In manual mode the discovery URL is the only one used, so
+                # keep it in sync with the renderer the user just selected.
+                self.settings["manual_renderer_url"] = renderer.location
+            save_settings(self.settings)
+            self._pending_renderer_location = renderer.location
+        self._wake.set()
+
+    def clear_remembered_renderers(self) -> None:
+        with self._lock:
+            if self.settings.get("remembered_renderers"):
+                self.settings["remembered_renderers"] = []
+                save_settings(self.settings)
+                LOG.info("Remembered renderers cleared")
+        self._wake.set()
+
+    def _remember_renderer(self, renderer: core.Renderer) -> None:
+        entry = renderer_to_dict(renderer)
+        with self._lock:
+            items = list(self.settings.get("remembered_renderers") or [])
+            updated = []
+            replaced = False
+            for old in items:
+                if not isinstance(old, dict):
+                    continue
+                same = (
+                    (renderer.udn and old.get("udn") == renderer.udn)
+                    or old.get("location") == renderer.location
+                )
+                if same:
+                    if not replaced:
+                        updated.append(entry)
+                        replaced = True
+                else:
+                    updated.append(old)
+            if not replaced:
+                updated.append(entry)
+            updated = updated[-32:]
+            if updated != items:
+                self.settings["remembered_renderers"] = updated
+                save_settings(self.settings)
+
+    def _remembered_renderers(self) -> List[core.Renderer]:
+        with self._lock:
+            raw = list(self.settings.get("remembered_renderers") or [])
+        result: List[core.Renderer] = []
+        for item in raw:
+            parsed = renderer_from_dict(item)
+            if parsed is not None:
+                result.append(parsed)
+        return result
+
+    def _discovery_timeout_value(self) -> float:
+        try:
+            return float(self.settings.get("discovery_timeout", 1.5))
+        except (TypeError, ValueError):
+            return 1.5
+
+    def _discovery_retry_value(self) -> float:
+        try:
+            return float(self.settings.get("discovery_retry_interval", 5.0))
+        except (TypeError, ValueError):
+            return 5.0
+
+    def set_notifications(self, enabled: bool) -> None:
+        with self._lock:
+            if self.settings.get("notifications") != enabled:
+                self.settings["notifications"] = enabled
+                save_settings(self.settings)
+                LOG.info("Desktop notifications: %s", enabled)
+        self._wake.set()
+
+    def set_restore_default_sink_on_quit(self, enabled: bool) -> None:
+        with self._lock:
+            if self.settings.get("restore_default_sink_on_quit") != enabled:
+                self.settings["restore_default_sink_on_quit"] = enabled
+                save_settings(self.settings)
+                LOG.info("Restore previous output on quit: %s", enabled)
+        self._wake.set()
+
+    def set_startup_delay(self, delay: float) -> None:
+        try:
+            delay = float(delay)
+        except (TypeError, ValueError):
+            return
+        if not (0.0 <= delay <= 120.0):
+            return
+        with self._lock:
+            if self.settings.get("startup_delay") != delay:
+                self.settings["startup_delay"] = delay
+                save_settings(self.settings)
+                LOG.info("Startup delay set to %.1fs", delay)
+        self._wake.set()
+
+    def set_tray_icon(self, icon: str) -> None:
+        if icon not in {i for i, _ in TRAY_ICONS}:
+            return
+        with self._lock:
+            if self.settings.get("tray_icon") != icon:
+                self.settings["tray_icon"] = icon
+                save_settings(self.settings)
+                LOG.info("Tray icon set to %s", icon)
+        self._wake.set()
+
+    def request_manual_files(self, paths: List[str]) -> None:
+        paths = [p for p in paths if p]
+        if not paths:
+            return
+        with self._lock:
+            self._pending_manual = paths
+            self._cancel_manual_request = False
+        self._wake.set()
+
+    def request_manual_file(self, path: str) -> None:
+        self.request_manual_files([path])
+
+    def cancel_manual_file(self) -> None:
+        with self._lock:
+            self._cancel_manual_request = True
+        self._wake.set()
+
+    def toggle_manual_pause(self) -> None:
+        with self._lock:
+            self._manual_pause_toggle = True
+        self._wake.set()
+
+    def manual_next(self) -> None:
+        with self._lock:
+            self._manual_next_request = True
+        self._wake.set()
+
+    def manual_previous(self) -> None:
+        with self._lock:
+            self._manual_prev_request = True
+        self._wake.set()
+
+    def rediscover(self) -> None:
+        with self._lock:
+            self._rediscover = True
+        self._wake.set()
+
+    def select_renderer(self, location: str) -> None:
+        with self._lock:
+            changed = False
+            if self.settings.get("renderer_location") != location:
+                self.settings["renderer_location"] = location
+                self.settings["renderer_udn"] = None
+                changed = True
+                LOG.info("Renderer selected: %s", location)
+            if (self.settings.get("discovery_method") == "manual"
+                    and self.settings.get("manual_renderer_url") != location):
+                self.settings["manual_renderer_url"] = location
+                changed = True
+            if changed:
+                save_settings(self.settings)
+            self._pending_renderer_location = location
+        self._wake.set()
+
+    # ── renderer access ──────────────────────────────────────────────────
+
+    def _choose_renderer(self, renderers: List[core.Renderer]) -> Optional[core.Renderer]:
+        with self._lock:
+            location = self.settings.get("renderer_location")
+            udn = self.settings.get("renderer_udn")
+            method = self.settings.get("discovery_method", "ssdp")
+        if location or udn:
+            # Remembered descriptions are menu entries, not proof that a
+            # device is online. Only choose freshly fetched descriptions.
+            if location:
+                for renderer in renderers:
+                    if renderer.location == location:
+                        return renderer
+            if udn:
+                for renderer in renderers:
+                    if renderer.udn == udn:
+                        return renderer
+            return None
+        if method == "cached_first":
+            cached = core._load_cached_location()
+            if cached:
+                for renderer in renderers:
+                    if renderer.location == cached:
+                        return renderer
+        preferred = [r for r in renderers if "bitperfect" in r.friendly_name.lower()]
+        return (preferred or renderers)[0] if renderers else None
+
+    @staticmethod
+    def _dedupe_renderers(renderers: List[core.Renderer]) -> List[core.Renderer]:
+        unique: List[core.Renderer] = []
+        seen = set()
+        for renderer in renderers:
+            key = renderer.udn or renderer.location
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(renderer)
+        unique.sort(key=lambda r: r.friendly_name.lower())
+        return unique
+
+    def _log_renderer_error(self, message: str, warning: bool = True) -> None:
+        if message == self._last_renderer_error:
+            return
+        self._last_renderer_error = message
+        if warning:
+            LOG.warning("Renderer discovery: %s", message)
+        else:
+            LOG.info("Renderer discovery: %s", message)
+
+    def _fetch_explicit_renderer(
+        self, location: Optional[str], udn: Optional[str], timeout: float
+    ) -> Optional[core.Renderer]:
+        remembered = self._remembered_renderers()
+        candidates: List[str] = []
+        if location:
+            candidates.append(location)
+        if udn:
+            for renderer in remembered:
+                if renderer.udn == udn and renderer.location not in candidates:
+                    candidates.append(renderer.location)
+        for url in candidates:
+            try:
+                renderer = core.fetch_renderer(url, timeout=max(2.0, timeout))
+                self._remember_renderer(renderer)
+                return renderer
+            except Exception as exc:
+                LOG.debug("Direct fetch of %s failed: %s", url, exc)
+        return None
+
+    def _get_renderer(self) -> Optional[core.Renderer]:
+        if self.renderer is not None:
+            return self.renderer
+        now = time.monotonic()
+        if now - self.renderer_last_try < self._discovery_retry_value():
+            return None
+        self.renderer_last_try = now
+        timeout = self._discovery_timeout_value()
+        fetch_timeout = max(2.0, timeout)
+        with self._lock:
+            method = self.settings.get("discovery_method", "ssdp")
+            manual_url = str(self.settings.get("manual_renderer_url") or "").strip()
+            location = self.settings.get("renderer_location")
+            udn = self.settings.get("renderer_udn")
+        self.searching = True
+        self._publish()
+        renderers: List[core.Renderer] = []
+        chosen: Optional[core.Renderer] = None
+        try:
+            if method == "manual":
+                if not manual_url:
+                    raise RuntimeError("manual renderer URL is not configured")
+                renderer = core.fetch_renderer(manual_url, timeout=fetch_timeout)
+                renderers = [renderer]
+                self._remember_renderer(renderer)
+                with self._lock:
+                    if (self.settings.get("renderer_location") != renderer.location
+                            or self.settings.get("renderer_udn") != (renderer.udn or None)):
+                        self.settings["renderer_location"] = renderer.location
+                        self.settings["renderer_udn"] = renderer.udn or None
+                        save_settings(self.settings)
+                chosen = renderer
+            elif method == "cached_first" and not (location or udn):
+                cached = core._load_cached_location()
+                if cached:
+                    try:
+                        renderer = core.fetch_renderer(cached, timeout=fetch_timeout)
+                        renderers = [renderer]
+                        self._remember_renderer(renderer)
+                        chosen = renderer
+                    except Exception as exc:
+                        LOG.debug("Cached renderer %s unavailable: %s", cached, exc)
+                if chosen is None:
+                    renderers = core.discover_renderers(
+                        timeout=timeout, fetch_timeout=fetch_timeout
+                    )
+                    for renderer in renderers:
+                        self._remember_renderer(renderer)
+                    chosen = self._choose_renderer(renderers)
+            else:
+                try:
+                    renderers = core.discover_renderers(
+                        timeout=timeout, fetch_timeout=fetch_timeout
+                    )
+                except Exception:
+                    if not (location or udn):
+                        raise
+                    # No SSDP replies must not bypass direct-URL recovery.
+                    LOG.debug("SSDP failed; trying the selected URL", exc_info=True)
+                for renderer in renderers:
+                    self._remember_renderer(renderer)
+                chosen = self._choose_renderer(renderers)
+                if chosen is None and (location or udn):
+                    # The selected/remembered renderer was not found by SSDP
+                    # (or has moved); try fetching its description URL directly.
+                    direct = self._fetch_explicit_renderer(location, udn, timeout)
+                    if direct is not None:
+                        renderers.append(direct)
+                        chosen = direct
+        except Exception as exc:
+            message = str(exc)
+            if message != self._last_renderer_error:
+                LOG.warning("Renderer discovery failed: %s", message)
+                self._last_renderer_error = message
+            self.searching = False
+            self.renderers = []
+            self.renderer = None
+            return None
+        self.searching = False
+        self.renderers = self._dedupe_renderers(renderers)
+        LOG.info("Discovered renderers: %s", [
+            f"{r.friendly_name} ({r.location})" for r in self.renderers
+        ])
+        if chosen is None:
+            self._log_renderer_error("selected renderer not found")
+            self.renderer = None
+            return None
+        self._last_renderer_error = ""
+        previous = self.renderer
+        self.renderer = chosen
+        if previous is None or (previous.udn or previous.location) != (chosen.udn or chosen.location):
+            self._notify("Renderer connected", chosen.friendly_name)
+        core._save_cached_location(chosen.location)
+        with self._lock:
+            if self.settings.get("renderer_location"):
+                if self.settings.get("renderer_udn") != chosen.udn:
+                    self.settings["renderer_udn"] = chosen.udn
+                    save_settings(self.settings)
+        LOG.info('Renderer: "%s" at %s', chosen.friendly_name, chosen.location)
+        return self.renderer
+
+    def _drop_renderer(self, reason: str) -> None:
+        if self.renderer is not None:
+            LOG.warning("Renderer connection lost: %s", reason)
+            self._notify("Renderer disconnected", self.renderer.friendly_name)
+        else:
+            LOG.debug("Renderer error: %s", reason)
+        self.renderer = None
+        self.renderer_last_try = time.monotonic()
+
+    def _call(self, renderer: core.Renderer, action: str, args: dict, timeout: float = 3.0) -> str:
+        return core.soap_call(
+            renderer.avtransport_control, renderer.avtransport_type,
+            action, args, timeout=timeout,
+        )
+
+    def _state_and_uri(self, renderer: core.Renderer) -> Tuple[str, str]:
+        import html
+
+        info = self._call(renderer, "GetTransportInfo", {"InstanceID": "0"})
+        media = self._call(renderer, "GetMediaInfo", {"InstanceID": "0"})
+        state_match = re.search(r"<CurrentTransportState>([^<]*)</CurrentTransportState>", info)
+        uri_match = re.search(r"<CurrentURI>([^<]*)</CurrentURI>", media)
+        state = state_match.group(1) if state_match else "UNKNOWN"
+        uri = html.unescape(uri_match.group(1)) if uri_match else ""
+        return state, uri
+
+    def _ensure_volume(self, renderer: core.Renderer) -> None:
+        if not (renderer.rendering_control and renderer.rendering_control_type):
+            return
+        try:
+            core.soap_call(renderer.rendering_control, renderer.rendering_control_type,
+                           "SetMute", {"InstanceID": "0", "Channel": "Master", "DesiredMute": "0"},
+                           timeout=2.0)
+            core.soap_call(renderer.rendering_control, renderer.rendering_control_type,
+                           "SetVolume", {"InstanceID": "0", "Channel": "Master", "DesiredVolume": "100"},
+                           timeout=2.0)
+        except Exception as exc:
+            LOG.debug("Volume setup failed: %s", exc)
+
+    def _try_seek(self, renderer: core.Renderer, position_us: int) -> None:
+        try:
+            self._call(renderer, "Seek", {
+                "InstanceID": "0",
+                "Unit": "REL_TIME",
+                "Target": format_seek_target(max(0, int(position_us)) // 1000),
+            })
+        except Exception as exc:
+            LOG.debug("Seek ignored: %s", exc)
+
+    @staticmethod
+    def _didl(url: str, mime: str, metadata: dict) -> str:
+        return direct.didl_lite(
+            url, mime,
+            str(metadata.get("title") or ""),
+            str(metadata.get("artist") or ""),
+            str(metadata.get("album") or ""),
+            int(int(metadata.get("length_us") or 0) // 1000),
+        )
+
+    # ── MPRIS parsing ────────────────────────────────────────────────────
+
+    @staticmethod
+    def _parse_player(player: dict) -> Optional[dict]:
+        meta = player.get("meta") or {}
+        raw_url = str(meta.get("xesam:url") or "")
+        if not raw_url:
+            raw_url = resolve_missing_mpris_url(player, meta)
+        normalized = normalize_track_url(raw_url)
+        artist_value = meta.get("xesam:artist")
+        if isinstance(artist_value, list):
+            artist = ", ".join(str(x) for x in artist_value if str(x))
+        else:
+            artist = str(artist_value or "")
+        info = {
+            "bus": player["bus"],
+            "suffix": player["suffix"],
+            "identity": player["identity"],
+            "status": player["status"],
+            "position_us": int(player.get("position_us") or 0),
+            "metadata": {
+                "title": str(meta.get("xesam:title") or ""),
+                "artist": artist,
+                "album": str(meta.get("xesam:album") or ""),
+                "length_us": int(meta.get("mpris:length") or 0),
+            },
+            "trackid": str(meta.get("mpris:trackid") or ""),
+            "normalized": normalized,
+        }
+        if normalized is not None:
+            kind, source = normalized
+            if kind == "url":
+                info["kind"] = "url"
+                info["source"] = source
+                info["key"] = f"url:{source}"
+            else:
+                info["kind"] = "file"
+                info["source"] = source
+                info["key"] = f"file:{info['trackid']}|{source}"
+        return info
+
+    @staticmethod
+    def _preferred_rank(suffix: str) -> int:
+        try:
+            return PREFERRED_PLAYERS.index(suffix.lower())
+        except ValueError:
+            return len(PREFERRED_PLAYERS)
+
+    def _select_mpris(self, infos: List[dict]) -> Tuple[Optional[dict], Optional[str]]:
+        playing = [
+            p for p in infos
+            if p.get("status") == "Playing" and p.get("normalized") is not None
+        ]
+        if playing:
+            playing.sort(key=lambda p: (self._preferred_rank(p["suffix"]), p["suffix"]))
+            return playing[0], "playing"
+        if self.mpris_player_bus:
+            for p in infos:
+                if p["bus"] == self.mpris_player_bus and p.get("status") == "Paused" and p.get("normalized") is not None:
+                    return p, "paused"
+        return None, None
+
+    @staticmethod
+    def _player_label(info: dict) -> str:
+        return info.get("title") or info.get("identity") or info.get("suffix") or "player"
+
+    # ── MPRIS casting ────────────────────────────────────────────────────
+
+    def _release_mpris(self, renderer: Optional[core.Renderer], stop: bool) -> None:
+        if stop and renderer is not None and self.mpris_key is not None:
+            try:
+                self._call(renderer, "Stop", {"InstanceID": "0"}, timeout=2.0)
+            except Exception:
+                pass
+        if self.mpris_server is not None:
+            try:
+                self.mpris_server.shutdown()
+            except Exception:
+                pass
+        if self.mpris_key is not None:
+            LOG.info("Released MPRIS cast %s", self.mpris_key)
+        self.mpris_key = None
+        self.mpris_url = None
+        self.mpris_mime = None
+        self.mpris_meta_key = None
+        self.mpris_server = None
+        self.mpris_seekable = False
+        self.mpris_grace_until = 0.0
+        self.mpris_pending_seek_us = 0
+        self.mpris_hist = None
+        self._mpris_audio_properties = {}
+
+    def _mpris_start(self, renderer: core.Renderer, info: dict, position_us: int) -> None:
+        kind = info["kind"]
+        source = info["source"]
+        metadata = info["metadata"]
+        server: Optional[direct.FileServer] = None
+        if kind == "file":
+            path = Path(source)
+            if not path.is_file():
+                raise RuntimeError(f"not a file: {path}")
+            mime = direct.mime_for(path)
+            server = direct.FileServer(path, mime, 0)
+            server.start()
+            remote_host = urllib.parse.urlsplit(renderer.location).hostname or "127.0.0.1"
+            ip = core.local_ip_for(remote_host)
+            url = f"http://{ip}:{server.port}{server.track_path}"
+        else:
+            url = str(source)
+            mime = guess_url_mime(url)
+        try:
+            self._ensure_volume(renderer)
+            self._call(renderer, "SetAVTransportURI", {
+                "InstanceID": "0",
+                "CurrentURI": url,
+                "CurrentURIMetaData": self._didl(url, mime, metadata),
+            })
+            self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+            self.mpris_grace_until = time.monotonic() + 2.5
+            if server is not None and position_us > 1_000_000:
+                self._try_seek(renderer, position_us)
+        except Exception:
+            if server is not None:
+                server.shutdown()
+            raise
+
+        old_server = self.mpris_server
+        self.mpris_key = info["key"]
+        self.mpris_url = url
+        self.mpris_mime = mime
+        self.mpris_meta_key = (
+            metadata.get("title"), metadata.get("artist"),
+            metadata.get("album"), metadata.get("length_us"),
+        )
+        self.mpris_server = server
+        self.mpris_seekable = server is not None
+        self.mpris_pending_seek_us = 0
+        self.mpris_player_bus = info["bus"]
+        if kind == "file":
+            self._mpris_audio_properties = direct.audio_properties(
+                direct.probe_metadata(Path(source))
+            )
+        else:
+            self._mpris_audio_properties = {}
+        if old_server is not None:
+            old_server.shutdown()
+        LOG.info("Bit-perfect cast: %s (%s) -> %s",
+                 metadata.get("title") or url, info.get("identity"), url)
+
+    def _mpris_restore(self, renderer: core.Renderer, metadata: dict, position_us: int) -> None:
+        url = self.mpris_url
+        if url is None:
+            return
+        self._ensure_volume(renderer)
+        self._call(renderer, "SetAVTransportURI", {
+            "InstanceID": "0",
+            "CurrentURI": url,
+            "CurrentURIMetaData": self._didl(url, self.mpris_mime or "audio/mpeg", metadata),
+        })
+        self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+        self.mpris_grace_until = time.monotonic() + 2.5
+        if self.mpris_seekable and position_us > 1_000_000:
+            self._try_seek(renderer, position_us)
+
+    def _mpris_ensure_playing(self, renderer: core.Renderer, info: dict, meta_key: tuple, position_us: int) -> None:
+        metadata = info["metadata"]
+        if meta_key != self.mpris_meta_key and self.mpris_url is not None:
+            try:
+                self._call(renderer, "SetNextAVTransportURI", {
+                    "InstanceID": "0",
+                    "NextURI": self.mpris_url,
+                    "NextURIMetaData": self._didl(self.mpris_url, self.mpris_mime or "audio/mpeg", metadata),
+                })
+                self.mpris_meta_key = meta_key
+            except Exception:
+                pass
+        state, uri = self._state_and_uri(renderer)
+        now = time.monotonic()
+        if self.mpris_url is not None and uri != self.mpris_url and state not in ("TRANSITIONING",):
+            self._mpris_restore(renderer, metadata, position_us)
+            return
+        if state in ("PLAYING", "TRANSITIONING"):
+            return
+        if now < self.mpris_grace_until:
+            return
+        if state in ("PAUSED_PLAYBACK", "STOPPED") and uri == self.mpris_url:
+            if state == "PAUSED_PLAYBACK" or not self.mpris_seekable:
+                self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+                self.mpris_grace_until = now + 2.5
+                if self.mpris_seekable and position_us > 1_000_000:
+                    self._try_seek(renderer, position_us)
+                return
+        if state in ("PAUSED_PLAYBACK", "STOPPED", "NO_MEDIA_PRESENT", "UNKNOWN"):
+            self._mpris_restore(renderer, metadata, position_us)
+
+    def _mpris_ensure_paused(self, renderer: core.Renderer, info: dict, meta_key: tuple) -> None:
+        metadata = info["metadata"]
+        if meta_key != self.mpris_meta_key and self.mpris_url is not None:
+            try:
+                self._call(renderer, "SetNextAVTransportURI", {
+                    "InstanceID": "0",
+                    "NextURI": self.mpris_url,
+                    "NextURIMetaData": self._didl(self.mpris_url, self.mpris_mime or "audio/mpeg", metadata),
+                })
+                self.mpris_meta_key = meta_key
+            except Exception:
+                pass
+        state, _uri = self._state_and_uri(renderer)
+        if state in ("PLAYING", "TRANSITIONING"):
+            try:
+                self._call(renderer, "Pause", {"InstanceID": "0"})
+            except Exception:
+                pass
+
+    def _detect_mpris_seek(self, info: dict) -> Optional[int]:
+        if not self.mpris_seekable or info.get("key") != self.mpris_key:
+            return None
+        now = time.monotonic()
+        position = int(info.get("position_us") or 0)
+        status = info.get("status")
+        pending: Optional[int] = None
+        hist = self.mpris_hist
+        if hist and hist["key"] == info.get("key") and hist["status"] == status:
+            expected = hist["pos"]
+            if status == "Playing":
+                expected += int((now - hist["mono"]) * 1_000_000)
+            if abs(position - expected) > 3_000_000:
+                pending = max(0, position)
+        self.mpris_hist = {
+            "key": info.get("key"),
+            "status": status,
+            "pos": position,
+            "mono": now,
+        }
+        return pending
+
+    def _handle_mpris(self, renderer: core.Renderer, info: dict, action_state: str) -> None:
+        if info is None or info.get("normalized") is None:
+            return
+        meta_key = (
+            info["metadata"].get("title"), info["metadata"].get("artist"),
+            info["metadata"].get("album"), info["metadata"].get("length_us"),
+        )
+        position_us = info.get("position_us", 0)
+        seek_pending = self._detect_mpris_seek(info)
+        if action_state == "playing":
+            if self.mpris_key != info["key"]:
+                self._mpris_start(renderer, info, position_us)
+            else:
+                self._mpris_ensure_playing(renderer, info, meta_key, position_us)
+            self.mpris_player_bus = info["bus"]
+        elif action_state == "paused":
+            if self.mpris_key == info["key"]:
+                self._mpris_ensure_paused(renderer, info, meta_key)
+        if seek_pending is not None and self.mpris_key == info["key"]:
+            self._try_seek(renderer, seek_pending)
+
+    # ── External manual cast override (dlna_cast_file.py / fooyin Run) ───
+
+    def _external_override_active(self, renderer: core.Renderer) -> bool:
+        data = cast_state.read_override()
+        if not data:
+            return False
+        mode = str(data.get("mode") or "")
+        pid = int(data.get("pid") or 0)
+        url = str(data.get("url") or "")
+        try:
+            age = time.time() - float(data.get("created") or 0)
+        except (TypeError, ValueError):
+            age = 0.0
+        if mode == "file":
+            if cast_state.pid_alive(pid):
+                return True
+            cast_state.clear_override()
+            return False
+        if mode == "url":
+            try:
+                state, uri = self._state_and_uri(renderer)
+            except Exception:
+                return age < 30.0
+            if age < 4.0 and uri != url:
+                return True
+            if uri == url and state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"):
+                return True
+            cast_state.clear_override()
+            return False
+        cast_state.clear_override()
+        return False
+
+    # ── Compatibility stream ─────────────────────────────────────────────
+
+    def _release_compat(self, renderer: Optional[core.Renderer], stop: bool) -> None:
+        if stop and renderer is not None and self.compat_active:
+            try:
+                self._call(renderer, "Stop", {"InstanceID": "0"}, timeout=2.0)
+            except Exception:
+                pass
+        if self.compat_server is not None:
+            try:
+                self.compat_server.shutdown()
+            except Exception:
+                pass
+        if self.compat_active:
+            LOG.info("Released compatibility system-audio stream")
+        self.compat_server = None
+        self.compat_url = None
+        self.compat_mime = "audio/flac"
+        self.compat_active = False
+        self.compat_grace_until = 0.0
+
+    def _compat_audio_properties(self) -> Dict[str, object]:
+        codec = self.settings.get("compat_codec", "flac")
+        props: Dict[str, object] = {
+            "codec": "FLAC" if codec == "flac" else "Opus",
+            "sample_rate": 48000,
+        }
+        if codec == "flac":
+            props["bit_depth"] = 16
+        else:
+            bitrate = str(self.settings.get("compat_bitrate", "192k")).strip().lower()
+            if bitrate.endswith("k"):
+                bitrate = bitrate[:-1]
+            try:
+                kbps = int(bitrate)
+            except ValueError:
+                kbps = 0
+            if kbps > 0:
+                props["bitrate_kbps"] = kbps
+        return props
+
+    def _start_compat(self, renderer: core.Renderer) -> None:
+        codec = self.settings.get("compat_codec", "flac")
+        bitrate = self.settings.get("compat_bitrate", "192k")
+        server = core.StreamServer(0, f"{COMPAT_SINK}.monitor", codec, bitrate, False)
+        server.start()
+        try:
+            remote_host = urllib.parse.urlsplit(renderer.location).hostname or "127.0.0.1"
+            ip = core.local_ip_for(remote_host)
+            url = f"http://{ip}:{server.port}{server.stream_path}"
+            self._ensure_volume(renderer)
+            self._call(renderer, "SetAVTransportURI", {
+                "InstanceID": "0",
+                "CurrentURI": url,
+                "CurrentURIMetaData": direct.didl_lite(
+                    url, server.mime, "PC system audio", "Compatibility mode", "", 0
+                ),
+            })
+            self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+        except Exception:
+            server.shutdown()
+            raise
+        old = self.compat_server
+        self.compat_server = server
+        self.compat_url = url
+        self.compat_mime = server.mime
+        self.compat_active = True
+        self.compat_grace_until = time.monotonic() + 2.5
+        if old is not None:
+            old.shutdown()
+        LOG.info("Compatibility stream started (%s %s): %s", codec, bitrate, url)
+
+    def _handle_compat(self, renderer: core.Renderer) -> None:
+        if not self.compat_active or self.compat_server is None:
+            self._start_compat(renderer)
+            return
+        state, uri = self._state_and_uri(renderer)
+        now = time.monotonic()
+        if self.compat_url is None:
+            return
+        if uri != self.compat_url and state not in ("TRANSITIONING",):
+            self._compat_restore(renderer)
+            return
+        if state in ("PLAYING", "TRANSITIONING"):
+            return
+        if now < self.compat_grace_until:
+            return
+        if state in ("PAUSED_PLAYBACK", "STOPPED", "NO_MEDIA_PRESENT", "UNKNOWN"):
+            self._compat_restore(renderer)
+
+    def _compat_restore(self, renderer: core.Renderer) -> None:
+        url = self.compat_url
+        if url is None:
+            return
+        self._ensure_volume(renderer)
+        self._call(renderer, "SetAVTransportURI", {
+            "InstanceID": "0",
+            "CurrentURI": url,
+            "CurrentURIMetaData": direct.didl_lite(
+                url, self.compat_mime or "audio/flac",
+                "PC system audio", "Compatibility mode", "", 0
+            ),
+        })
+        self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+        self.compat_grace_until = time.monotonic() + 2.5
+
+    # ── Manual file cast ─────────────────────────────────────────────────
+
+    def _release_manual(self, renderer: Optional[core.Renderer], stop: bool) -> None:
+        if stop and renderer is not None and self.manual_active:
+            try:
+                self._call(renderer, "Stop", {"InstanceID": "0"}, timeout=2.0)
+            except Exception:
+                pass
+        if self.manual_server is not None:
+            try:
+                self.manual_server.shutdown()
+            except Exception:
+                pass
+        if self.manual_active:
+            LOG.info("Released manual cast %s", self.manual_title)
+        self.manual_active = False
+        self.manual_path = None
+        self.manual_url = None
+        self.manual_server = None
+        self.manual_title = ""
+        self.manual_source = None
+        self.manual_paused = False
+        self.manual_seen_active = False
+        self.manual_deadline = 0.0
+        self.manual_cancel_requested = False
+        self._manual_audio_properties = {}
+
+    def _start_manual(self, renderer: core.Renderer, raw_path: str) -> None:
+        normalized = direct.normalize_input(raw_path)
+        if normalized is None:
+            raise RuntimeError(f"unsupported source: {raw_path}")
+        kind, value = normalized
+        server = None
+        audio_props: Dict[str, object] = {}
+        if kind == "file":
+            path = Path(value).resolve()
+            if not path.is_file():
+                raise RuntimeError(f"not a file: {path}")
+            mime = direct.mime_for(path)
+            meta = direct.probe_metadata(path)
+            title = meta.get("title") or path.stem
+            artist = meta.get("artist") or ""
+            album = meta.get("album") or ""
+            duration_ms = int(meta.get("duration_ms") or 0)
+            audio_props = direct.audio_properties(meta)
+            server = direct.FileServer(path, mime, 0)
+            server.start()
+            remote_host = urllib.parse.urlsplit(renderer.location).hostname or "127.0.0.1"
+            ip = core.local_ip_for(remote_host)
+            url = f"http://{ip}:{server.port}{server.track_path}"
+            display = path.name
+        else:
+            url = str(value)
+            mime = guess_url_mime(url)
+            title = urllib.parse.unquote(Path(urllib.parse.urlsplit(url).path).name) or url
+            artist = ""
+            album = ""
+            duration_ms = 0
+            display = title
+        try:
+            self._ensure_volume(renderer)
+            self._call(renderer, "SetAVTransportURI", {
+                "InstanceID": "0",
+                "CurrentURI": url,
+                "CurrentURIMetaData": direct.didl_lite(url, mime, title, artist, album, duration_ms),
+            })
+            self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+        except Exception:
+            if server is not None:
+                server.shutdown()
+            raise
+        self.manual_server = server
+        self.manual_url = url
+        self.manual_title = display
+        self.manual_source = raw_path
+        self.manual_path = Path(value) if kind == "file" else None
+        self.manual_active = True
+        self.manual_paused = False
+        self.manual_seen_active = False
+        self.manual_deadline = time.monotonic() + 10.0
+        self.manual_cancel_requested = False
+        self._manual_audio_properties = audio_props
+        LOG.info("Manual cast: %s -> %s", display, url)
+        self._notify("Casting file", f"{display} → {renderer.friendly_name}")
+
+    def _poll_manual(self, renderer: core.Renderer) -> None:
+        if not self.manual_active:
+            return
+        with self._lock:
+            pause_toggle = self._manual_pause_toggle
+            self._manual_pause_toggle = False
+            next_request = self._manual_next_request
+            self._manual_next_request = False
+            prev_request = self._manual_prev_request
+            self._manual_prev_request = False
+        if self.manual_cancel_requested:
+            self._release_manual(renderer, stop=True)
+            return
+        if next_request:
+            if self.manual_queue:
+                next_path = self.manual_queue.pop(0)
+                if self.manual_source:
+                    self.manual_history.append(self.manual_source)
+                LOG.info("Manual next: %s", next_path)
+                self._release_manual(renderer, stop=False)
+                self._start_manual(renderer, next_path)
+            return
+        if prev_request:
+            if self.manual_history:
+                prev_path = self.manual_history.pop()
+                if self.manual_source:
+                    self.manual_queue.insert(0, self.manual_source)
+                LOG.info("Manual previous: %s", prev_path)
+                self._release_manual(renderer, stop=False)
+                self._start_manual(renderer, prev_path)
+            return
+        if pause_toggle:
+            state, _uri = self._state_and_uri(renderer)
+            if state == "PLAYING":
+                self._call(renderer, "Pause", {"InstanceID": "0"})
+                self.manual_paused = True
+            elif state == "PAUSED_PLAYBACK":
+                self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+                self.manual_paused = False
+            return
+        state, _uri = self._state_and_uri(renderer)
+        if state == "PAUSED_PLAYBACK":
+            self.manual_paused = True
+        elif state == "PLAYING":
+            self.manual_paused = False
+        if state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"):
+            self.manual_seen_active = True
+        elif state in ("STOPPED", "NO_MEDIA_PRESENT"):
+            if self.manual_seen_active:
+                if self.settings.get("manual_auto_stop", True):
+                    if self.manual_queue:
+                        next_path = self.manual_queue.pop(0)
+                        if self.manual_source:
+                            self.manual_history.append(self.manual_source)
+                        LOG.info("Manual cast finished, playing next: %s", next_path)
+                        self._release_manual(renderer, stop=False)
+                        self._start_manual(renderer, next_path)
+                    else:
+                        self._release_manual(renderer, stop=False)
+                return
+            if time.monotonic() > self.manual_deadline:
+                self._release_manual(renderer, stop=False)
+                return
+
+    # ── Default sink management ──────────────────────────────────────────
+
+    def _apply_default_setting(self, mpris_names: Set[str]) -> None:
+        desired = bool(self.settings.get("use_default_sink", True))
+        current = self.pulse.get_default_sink()
+        if desired:
+            if current and current not in (COMPAT_SINK, SILENT_SINK):
+                if self.settings.get("previous_default_sink") != current:
+                    with self._lock:
+                        self.settings["previous_default_sink"] = current
+                        save_settings(self.settings)
+            if current != COMPAT_SINK:
+                self.pulse.set_default_sink(COMPAT_SINK)
+                LOG.info("System default sink -> %s", COMPAT_SINK)
+            self.pulse.move_other_inputs_to_compat(mpris_names)
+        else:
+            if current == COMPAT_SINK:
+                target = self.settings.get("previous_default_sink")
+                if not target or target in (COMPAT_SINK, SILENT_SINK) or self.pulse.sink_index(target) is None:
+                    target = self.pulse.fallback_sink()
+                if target:
+                    self.pulse.set_default_sink(target)
+                    LOG.info("System default sink restored -> %s", target)
+
+    # ── Main loop ────────────────────────────────────────────────────────
+
+    def _set_ui(self, status: str, detail: str = "") -> None:
+        self.status_text = status
+        self.status_detail = detail
+
+    def _publish(self) -> None:
+        display: List[Tuple[str, str]] = [
+            (r.friendly_name, r.location) for r in self.renderers
+        ]
+        seen_keys = {r.udn or r.location for r in self.renderers}
+        seen_locations = {r.location for r in self.renderers}
+        for renderer in self._remembered_renderers():
+            key = renderer.udn or renderer.location
+            if key in seen_keys or renderer.location in seen_locations:
+                continue
+            seen_keys.add(key)
+            seen_locations.add(renderer.location)
+            display.append((f"{renderer.friendly_name} (remembered)", renderer.location))
+        if self.manual_active:
+            active_audio_properties = self._manual_audio_properties
+        elif self.mpris_key is not None:
+            active_audio_properties = self._mpris_audio_properties
+        elif self.compat_active:
+            active_audio_properties = self._compat_audio_properties()
+        else:
+            active_audio_properties = {}
+        state = UiState(
+            mode=self.settings.get("mode", "auto"),
+            use_default_sink=bool(self.settings.get("use_default_sink", True)),
+            renderer=(
+                self.renderer.friendly_name if self.renderer is not None
+                else "Searching…" if self.searching else "No renderer"
+            ),
+            status=self.status_text,
+            detail=self.status_detail,
+            audio_properties=format_audio_properties(active_audio_properties),
+            manual_active=self.manual_active or self.manual_pending is not None,
+            manual_playing=self.manual_active,
+            manual_paused=self.manual_paused,
+            manual_has_next=bool(self.manual_queue),
+            manual_has_prev=bool(self.manual_history),
+            renderers=tuple(display),
+            renderer_location=self.renderer.location if self.renderer is not None else "",
+            searching=self.searching,
+            compat_codec=self.settings.get("compat_codec", "flac"),
+            compat_bitrate=self.settings.get("compat_bitrate", "192k"),
+            manual_auto_stop=bool(self.settings.get("manual_auto_stop", True)),
+            discovery_method=self.settings.get("discovery_method", "ssdp"),
+            discovery_timeout=float(self.settings.get("discovery_timeout", 1.5)),
+            discovery_retry_interval=float(
+                self.settings.get("discovery_retry_interval", 5.0)
+            ),
+            manual_renderer_url=str(self.settings.get("manual_renderer_url") or ""),
+            notifications=bool(self.settings.get("notifications", True)),
+            restore_default_sink_on_quit=bool(
+                self.settings.get("restore_default_sink_on_quit", True)
+            ),
+            startup_delay=float(self.settings.get("startup_delay", 0.0)),
+            tray_icon=str(self.settings.get("tray_icon") or "audio-speakers"),
+        )
+        if state != self._last_state:
+            self._last_state = state
+            try:
+                self.on_state(state)
+            except Exception:
+                LOG.debug("State callback failed", exc_info=True)
+
+    def _notify(self, title: str, body: str) -> None:
+        if self.on_notify is None:
+            return
+        if not self.settings.get("notifications", True):
+            return
+        try:
+            self.on_notify(title, body)
+        except Exception:
+            LOG.debug("Notification callback failed", exc_info=True)
+
+    def _abort_casts(self) -> None:
+        # Renderer communication failed: clean local resources without SOAP.
+        self.manual_pending = None
+        self.manual_queue = []
+        self.manual_history = []
+        self._release_manual(None, stop=False)
+        self._release_mpris(None, stop=False)
+        self._release_compat(None, stop=False)
+
+    def _tick(self) -> None:
+        self.pulse.ensure_sinks()
+
+        # Apply UI-triggered rediscovery / discovery-setting changes.
+        with self._lock:
+            rediscover = self._rediscover
+            self._rediscover = False
+            reset_renderer = self._reset_renderer
+            self._reset_renderer = False
+        if rediscover:
+            LOG.info("Rediscovering renderer")
+            try:
+                Path(core._renderer_cache_path()).unlink(missing_ok=True)
+            except Exception:
+                pass
+            reset_renderer = True
+        if reset_renderer:
+            self._abort_casts()
+            self.renderer = None
+            self.renderers = []
+            self.searching = True
+            self.renderer_last_try = 0.0
+
+        with self._lock:
+            pending_location = self._pending_renderer_location
+            self._pending_renderer_location = None
+        if pending_location is not None:
+            match = next((r for r in self.renderers if r.location == pending_location), None)
+            if match is not None and self.renderer is not None and self.renderer.location == pending_location:
+                pass
+            else:
+                self._abort_casts()
+                self.renderer = match
+                self.renderer_last_try = 0.0 if match is None else time.monotonic()
+                if match is not None:
+                    core._save_cached_location(match.location)
+                    with self._lock:
+                        if self.settings.get("renderer_location") == pending_location:
+                            if self.settings.get("renderer_udn") != match.udn:
+                                self.settings["renderer_udn"] = match.udn
+                                save_settings(self.settings)
+                    LOG.info('Renderer selected: "%s" at %s', match.friendly_name, match.location)
+
+        # Poll MPRIS and route player outputs to the silent (or compat) sink.
+        if self.monitor is None:
+            self.monitor = MprisMonitor()
+        try:
+            raw_players = self.monitor.poll()
+        except Exception as exc:
+            LOG.debug("MPRIS poll failed: %s", exc)
+            raw_players = []
+        infos = [self._parse_player(p) for p in raw_players]
+        infos = [p for p in infos if p is not None]
+        LOG.debug("MPRIS poll: %s", [
+            (p.get("suffix"), p.get("status"), p.get("key")) for p in infos
+        ])
+        mpris_names: Set[str] = set()
+        for p in raw_players:
+            for candidate in (p.get("suffix"), p.get("identity")):
+                text = str(candidate or "").strip().lower()
+                if text:
+                    mpris_names.add(text)
+                    mpris_names.add(PulseOutputs._norm_app(text))
+        mpris_names.discard("")
+
+        mode = self.settings.get("mode", "auto")
+        self.pulse.route_mpris_inputs(mpris_names, mode)
+
+        with self._lock:
+            default_dirty = self._default_dirty
+            self._default_dirty = False
+        if default_dirty or not self._default_initialized:
+            self._apply_default_setting(mpris_names)
+            self._default_initialized = True
+
+        # Consume commands from the tray.
+        with self._lock:
+            pending_manual = self._pending_manual
+            self._pending_manual = None
+            cancel_manual = self._cancel_manual_request
+            self._cancel_manual_request = False
+            if pending_manual:
+                self.manual_pending = pending_manual[0]
+                self.manual_queue = list(pending_manual[1:])
+                self.manual_history = []
+            if cancel_manual:
+                self.manual_pending = None
+                self.manual_queue = []
+                self.manual_history = []
+                self.manual_cancel_requested = True
+
+        if self._stop.is_set():
+            return
+        renderer = self._get_renderer()
+        if self._stop.is_set():
+            return
+
+        with self._lock:
+            compat_restart = self._compat_restart
+            self._compat_restart = False
+        if compat_restart:
+            LOG.info("Restarting compatibility stream with new codec/bitrate")
+            self._release_compat(renderer, stop=renderer is not None)
+
+        # Priority 1: manually selected file.
+        if self.manual_pending is not None:
+            if renderer is None:
+                self._set_ui("Waiting for renderer…", Path(self.manual_pending).name)
+                self._publish()
+                return
+            path = self.manual_pending
+            self.manual_pending = None
+            try:
+                self._release_compat(renderer, stop=False)
+                self._release_mpris(renderer, stop=False)
+                if self.manual_active:
+                    self._release_manual(renderer, stop=False)
+                self._start_manual(renderer, path)
+            except Exception as exc:
+                LOG.warning("Manual cast failed: %s", exc)
+                self.manual_queue = []
+                self.manual_history = []
+                self._release_manual(renderer, stop=False)
+                self._set_ui(f"Cast failed: {exc}")
+                self._publish()
+                return
+
+        if self.manual_active:
+            try:
+                self._poll_manual(renderer)
+            except Exception as exc:
+                LOG.warning("Manual cast error: %s", exc)
+                self._abort_casts()
+                self._drop_renderer(str(exc))
+                self._set_ui("Renderer unavailable — retrying…")
+                self._publish()
+                return
+            if self.manual_active:
+                detail = self.manual_title
+                if self.manual_queue:
+                    detail = f"{detail} (+{len(self.manual_queue)} queued)"
+                self._set_ui("Bit-perfect file", detail)
+                self._publish()
+                return
+
+        # No renderer: keep waiting without touching anything else.
+        if renderer is None:
+            if self.renderers:
+                self._set_ui("Select a renderer")
+            else:
+                self._set_ui("Renderer not found — retrying…")
+            self._publish()
+            return
+
+        # Yield to an external one-off cast (fooyin Run Services / direct script).
+        if self._external_override_active(renderer):
+            if self.compat_active:
+                self._release_compat(renderer, stop=False)
+            if self.mpris_key is not None:
+                self._release_mpris(renderer, stop=False)
+            self._set_ui("External cast active")
+            self._publish()
+            return
+
+        # Decide what should own the renderer.
+        allow_mpris = mode in ("auto", "bitperfect")
+        allow_compat = mode in ("auto", "system")
+        selected = None
+        mstate = None
+        if allow_mpris:
+            selected, mstate = self._select_mpris(infos)
+
+        compat_now = False
+        if allow_compat:
+            ignore = mpris_names if mode != "system" else set()
+            compat_inputs = self.pulse.compat_inputs(ignore)
+            if compat_inputs:
+                self.compat_last_input = time.monotonic()
+                compat_now = True
+            elif self.compat_active and time.monotonic() - self.compat_last_input < 2.0:
+                compat_now = True
+
+        if mode == "auto":
+            if selected is not None and mstate == "playing":
+                action = "mpris_playing"
+            elif compat_now:
+                action = "system"
+            elif selected is not None and mstate == "paused" and self.mpris_key is not None:
+                action = "mpris_paused"
+            else:
+                action = "idle"
+        elif mode == "bitperfect":
+            if selected is not None and mstate == "playing":
+                action = "mpris_playing"
+            elif selected is not None and mstate == "paused" and self.mpris_key is not None:
+                action = "mpris_paused"
+            else:
+                action = "idle"
+        else:  # system
+            action = "system" if compat_now else "idle"
+        LOG.debug("tick mode=%s action=%s compat_now=%s mpris_key=%s compat_active=%s selected=%s",
+                  mode, action, compat_now, self.mpris_key, self.compat_active,
+                  (selected or {}).get("suffix") if selected else None)
+
+        try:
+            if action in ("mpris_playing", "mpris_paused"):
+                if self.compat_active:
+                    self._release_compat(renderer, stop=False)
+                if selected is not None:
+                    self._handle_mpris(renderer, selected, mstate or "")
+                    metadata = selected["metadata"]
+                    title = metadata.get("title") or ""
+                    artist = metadata.get("artist") or ""
+                    label = selected.get("identity") or selected.get("suffix") or ""
+                    detail = title
+                    if title and artist:
+                        detail = f"{title} — {artist}"
+                    elif not detail:
+                        detail = selected.get("suffix", "")
+                    if action == "mpris_paused":
+                        self._set_ui(f"Bit-perfect paused — {label}", detail)
+                    else:
+                        self._set_ui(f"Bit-perfect — {label}", detail)
+                else:
+                    self._set_ui("Idle")
+            elif action == "system":
+                if self.mpris_key is not None:
+                    self._release_mpris(renderer, stop=False)
+                self._handle_compat(renderer)
+                self._set_ui("System audio (compatibility)", "not bit-perfect")
+            else:
+                if self.compat_active:
+                    self._release_compat(renderer, stop=True)
+                if self.mpris_key is not None:
+                    self._release_mpris(renderer, stop=True)
+                if not self._legacy_checked:
+                    self._legacy_checked = True
+                    try:
+                        state, uri = self._state_and_uri(renderer)
+                        if "/audio-content/uuid:" in uri and state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"):
+                            self._call(renderer, "Stop", {"InstanceID": "0"}, timeout=2.0)
+                            LOG.info("Stopped stale legacy pa-dlna stream")
+                    except Exception:
+                        pass
+                self._set_ui("Idle")
+        except Exception as exc:
+            LOG.warning("Renderer operation failed: %s", exc)
+            self._abort_casts()
+            self._drop_renderer(str(exc))
+            self._set_ui("Renderer unavailable — retrying…")
+
+        self._publish()
+
+    def _run(self) -> None:
+        LOG.info("Engine started (mode=%s, default_sink=%s)",
+                 self.settings.get("mode"), self.settings.get("use_default_sink"))
+        try:
+            delay = float(self.settings.get("startup_delay", 0.0) or 0.0)
+            if delay > 0:
+                LOG.info("Waiting %.1fs before starting engine", delay)
+                if self._stop.wait(delay):
+                    return
+            while not self._stop.is_set():
+                try:
+                    self._tick()
+                except Exception:
+                    LOG.exception("Unhandled engine tick error")
+                    self._set_ui("Error — retrying…")
+                    self._publish()
+                self._wake.wait(self.TICK_SECONDS)
+                self._wake.clear()
+        finally:
+            self._cleanup()
+
+    def _cleanup(self) -> None:
+        try:
+            renderer = self.renderer
+            self._release_manual(renderer, stop=True)
+            self._release_mpris(renderer, stop=True)
+            self._release_compat(renderer, stop=True)
+        except Exception:
+            pass
+        try:
+            if self.settings.get("restore_default_sink_on_quit", True):
+                restore = self.settings.get("previous_default_sink")
+            else:
+                restore = None
+            self.pulse.cleanup(restore)
+        except Exception:
+            LOG.debug("Pulse cleanup failed", exc_info=True)
+        LOG.info("Engine stopped")
+
+
+# ── GTK tray UI ───────────────────────────────────────────────────────────────
+
+def install_user_icons() -> None:
+    """Install bundled tray icons into the user hicolor theme for hosts that
+    resolve icons by name (XApp/Cinnamon)."""
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))
+    apps_dir = data_home / "icons" / "hicolor" / "scalable" / "apps"
+    changed = False
+    for name in TRAY_ICON_FILES.values():
+        src = ICON_DIR / f"{name}.svg"
+        if not src.is_file():
+            continue
+        dst = apps_dir / f"{name}.svg"
+        try:
+            content = src.read_bytes()
+            if not dst.exists() or dst.read_bytes() != content:
+                apps_dir.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(content)
+                changed = True
+        except Exception:
+            pass
+    if changed and shutil.which("gtk-update-icon-cache"):
+        try:
+            subprocess.run(
+                ["gtk-update-icon-cache", "-f", "-t", str(data_home / "icons" / "hicolor")],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+def _tray_icon_name(icon_id: str) -> str:
+    custom = TRAY_ICON_FILES.get(icon_id, icon_id)
+    try:
+        theme = Gtk.IconTheme.get_default()
+        theme.rescan_if_needed()
+        if theme.has_icon(custom):
+            return custom
+    except Exception:
+        pass
+    return icon_id
+
+
+def _load_tray_pixbuf(icon_id: str):
+    icon_name = TRAY_ICON_FILES.get(icon_id, icon_id)
+    path = ICON_DIR / f"{icon_name}.svg"
+    try:
+        return GdkPixbuf.Pixbuf.new_from_file_at_size(str(path), 24, 24)
+    except Exception:
+        pass
+    try:
+        return Gtk.IconTheme.get_default().load_icon(icon_id, 24, 0)
+    except Exception:
+        return None
+
+
+def _icon_menu_item(label: str, icon_name: str) -> Gtk.ImageMenuItem:
+    item = Gtk.ImageMenuItem(label=label)
+    item.set_image(Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU))
+    item.set_always_show_image(True)
+    return item
+
+
+def _icon_check_item(label: str, icon_name: Optional[str] = None) -> Gtk.CheckMenuItem:
+    item = Gtk.CheckMenuItem()
+    box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    if icon_name:
+        box.pack_start(Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU), False, False, 0)
+    box.pack_start(Gtk.Label(label=label), False, False, 0)
+    item.add(box)
+    return item
+
+
+def _configure_menu_label(item, chars: int = 38, fixed: bool = False, emphasis: bool = False) -> None:
+    label = item.get_child()
+    if isinstance(label, Gtk.Label):
+        label.set_single_line_mode(True)
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        label.set_max_width_chars(chars)
+        if fixed:
+            label.set_width_chars(chars)
+        if emphasis:
+            attributes = Pango.AttrList()
+            attributes.insert(Pango.attr_weight_new(Pango.Weight.SEMIBOLD))
+            label.set_attributes(attributes)
+
+
+def _set_menu_text(item, text: str, tooltip: Optional[str] = None) -> None:
+    # Metadata/device names may contain newlines; keep menu geometry stable.
+    label = " ".join(text.split())
+    if item.get_label() != label:
+        item.set_label(label)
+    tooltip = text if tooltip is None else tooltip
+    if item.get_tooltip_text() != tooltip:
+        item.set_tooltip_text(tooltip)
+
+
+class TrayApp:
+    def __init__(self):
+        self.engine = Engine(self._on_engine_state_threadsafe, self._on_notify_threadsafe)
+        self._state: Optional[UiState] = None
+        self._updating = False
+        self._quitting = False
+        self._state_lock = threading.Lock()
+        self._pending_state: Optional[UiState] = None
+        self._state_update_id = 0
+        self._tooltip = ""
+        self._tray_icon = "audio-speakers"
+        self._pause_icon = "media-playback-pause"
+
+        self.indicator = AyatanaAppIndicator3.Indicator.new(
+            APP_ID,
+            TRAY_ICON_FILES["audio-speakers"],
+            AyatanaAppIndicator3.IndicatorCategory.APPLICATION_STATUS,
+        )
+        try:
+            self.indicator.set_icon_theme_path(str(ICON_DIR))
+        except Exception as exc:
+            LOG.debug("Could not set indicator icon theme path: %s", exc)
+        self.indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.PASSIVE)
+        self.indicator.set_title(APP_NAME)
+        self._use_status_icon = False
+        self.status_icon = None
+
+        self.menu = Gtk.Menu()
+
+        self.renderer_menu = Gtk.Menu()
+        self.renderer_item = _icon_menu_item("Renderer", "video-display")
+        _configure_menu_label(self.renderer_item)
+        self.renderer_item.set_submenu(self.renderer_menu)
+        self._renderer_entries: Tuple[Tuple[str, str], ...] = ()
+        self._renderer_searching = True
+        self._renderer_no_selection: Optional[Gtk.RadioMenuItem] = None
+        self.renderer_radio_items: Dict[str, Gtk.RadioMenuItem] = {}
+        placeholder = _icon_menu_item("Searching for DLNA devices...", "edit-find")
+        placeholder.set_sensitive(False)
+        self.renderer_menu.append(placeholder)
+
+        self.status_item = _icon_menu_item("Starting…", "dialog-information")
+        self.status_item.set_sensitive(False)
+        _configure_menu_label(self.status_item, fixed=True)
+
+        self.detail_item = _icon_menu_item("No audio playing", "audio-x-generic")
+        self.detail_item.set_sensitive(False)
+        _configure_menu_label(self.detail_item, fixed=True, emphasis=True)
+
+        self.properties_item = _icon_menu_item("No audio properties", "audio-card")
+        self.properties_item.set_sensitive(False)
+        _configure_menu_label(self.properties_item, fixed=True)
+
+
+        mode_menu = Gtk.Menu()
+        self.mode_items: Dict[str, Gtk.RadioMenuItem] = {}
+        group: Optional[Gtk.RadioMenuItem] = None
+        for mode_id, label in MODES:
+            if group is None:
+                item = Gtk.RadioMenuItem(label=label)
+                group = item
+            else:
+                item = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+            item.connect("toggled", self._on_mode_toggled, mode_id)
+            mode_menu.append(item)
+            self.mode_items[mode_id] = item
+        self.mode_menu_item = _icon_menu_item("Mode", "emblem-system")
+        self.mode_menu_item.set_submenu(mode_menu)
+
+        compat_menu = Gtk.Menu()
+        self.compat_codec_items: Dict[str, Gtk.RadioMenuItem] = {}
+        group = None
+        for codec_id, label in COMPAT_CODECS:
+            if group is None:
+                item = Gtk.RadioMenuItem(label=label)
+                group = item
+            else:
+                item = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+            item.connect("toggled", self._on_compat_codec_toggled, codec_id)
+            compat_menu.append(item)
+            self.compat_codec_items[codec_id] = item
+        compat_menu.append(Gtk.SeparatorMenuItem())
+        self.compat_bitrate_items: Dict[str, Gtk.RadioMenuItem] = {}
+        group = None
+        for bitrate in COMPAT_BITRATES:
+            label = f"Opus · {bitrate.removesuffix('k')} kbps"
+            if group is None:
+                item = Gtk.RadioMenuItem(label=label)
+                group = item
+            else:
+                item = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+            item.connect("toggled", self._on_compat_bitrate_toggled, bitrate)
+            compat_menu.append(item)
+            self.compat_bitrate_items[bitrate] = item
+        self.compat_menu_item = _icon_menu_item("Compatibility stream", "audio-x-generic")
+        self.compat_menu_item.set_submenu(compat_menu)
+
+        discovery_menu = Gtk.Menu()
+
+        method_menu = Gtk.Menu()
+        self.discovery_method_items: Dict[str, Gtk.RadioMenuItem] = {}
+        group = None
+        for method_id, label in DISCOVERY_METHODS:
+            if group is None:
+                item = Gtk.RadioMenuItem(label=label)
+                group = item
+            else:
+                item = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+            item.connect("toggled", self._on_discovery_method_toggled, method_id)
+            method_menu.append(item)
+            self.discovery_method_items[method_id] = item
+        method_item = _icon_menu_item("Discovery method", "network-wired")
+        method_item.set_submenu(method_menu)
+        discovery_menu.append(method_item)
+
+        timeout_menu = Gtk.Menu()
+        self.discovery_timeout_items: Dict[float, Gtk.RadioMenuItem] = {}
+        group = None
+        for value in DISCOVERY_TIMEOUTS:
+            label = f"{value:g} s"
+            if group is None:
+                item = Gtk.RadioMenuItem(label=label)
+                group = item
+            else:
+                item = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+            item.connect("toggled", self._on_discovery_timeout_toggled, value)
+            timeout_menu.append(item)
+            self.discovery_timeout_items[value] = item
+        timeout_item = _icon_menu_item("Scan timeout", "preferences-system-time")
+        timeout_item.set_submenu(timeout_menu)
+        discovery_menu.append(timeout_item)
+
+        retry_menu = Gtk.Menu()
+        self.discovery_retry_items: Dict[float, Gtk.RadioMenuItem] = {}
+        group = None
+        for value in DISCOVERY_RETRY_INTERVALS:
+            label = f"{value:g} s"
+            if group is None:
+                item = Gtk.RadioMenuItem(label=label)
+                group = item
+            else:
+                item = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+            item.connect("toggled", self._on_discovery_retry_toggled, value)
+            retry_menu.append(item)
+            self.discovery_retry_items[value] = item
+        retry_item = _icon_menu_item("Retry interval", "view-refresh")
+        retry_item.set_submenu(retry_menu)
+        discovery_menu.append(retry_item)
+
+        discovery_menu.append(Gtk.SeparatorMenuItem())
+        self.set_manual_url_item = _icon_menu_item("Set manual discovery URL…", "insert-link")
+        self.set_manual_url_item.connect("activate", self._on_set_manual_url)
+        discovery_menu.append(self.set_manual_url_item)
+        self.add_renderer_item = _icon_menu_item("Add renderer URL…", "list-add")
+        self.add_renderer_item.connect("activate", self._on_add_renderer_url)
+        discovery_menu.append(self.add_renderer_item)
+        self.clear_remembered_item = _icon_menu_item("Clear remembered renderers", "edit-clear")
+        self.clear_remembered_item.connect("activate", self._on_clear_remembered)
+        discovery_menu.append(self.clear_remembered_item)
+        self.discovery_menu_item = _icon_menu_item("Discovery", "edit-find")
+        self.discovery_menu_item.set_submenu(discovery_menu)
+
+        system_menu = Gtk.Menu()
+        self.notifications_item = _icon_check_item("Desktop notifications", "preferences-desktop-notification")
+        self.notifications_item.connect("toggled", self._on_notifications_toggled)
+        system_menu.append(self.notifications_item)
+        self.restore_sink_item = _icon_check_item("Restore previous output on quit", "audio-card")
+        self.restore_sink_item.connect("toggled", self._on_restore_sink_toggled)
+        system_menu.append(self.restore_sink_item)
+        system_menu.append(Gtk.SeparatorMenuItem())
+
+        delay_menu = Gtk.Menu()
+        self.startup_delay_items: Dict[float, Gtk.RadioMenuItem] = {}
+        group = None
+        for value in STARTUP_DELAYS:
+            label = "No delay" if value == 0 else f"{value:g} s"
+            if group is None:
+                item = Gtk.RadioMenuItem(label=label)
+                group = item
+            else:
+                item = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+            item.connect("toggled", self._on_startup_delay_toggled, value)
+            delay_menu.append(item)
+            self.startup_delay_items[value] = item
+        delay_item = _icon_menu_item("Startup delay", "preferences-system-time")
+        delay_item.set_submenu(delay_menu)
+        system_menu.append(delay_item)
+
+        icon_menu = Gtk.Menu()
+        self.tray_icon_items: Dict[str, Gtk.RadioMenuItem] = {}
+        group = None
+        for icon_id, label in TRAY_ICONS:
+            if group is None:
+                item = Gtk.RadioMenuItem(label=label)
+                group = item
+            else:
+                item = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+            item.connect("toggled", self._on_tray_icon_toggled, icon_id)
+            icon_menu.append(item)
+            self.tray_icon_items[icon_id] = item
+        icon_item = _icon_menu_item("Tray icon", "image-x-generic")
+        icon_item.set_submenu(icon_menu)
+        system_menu.append(icon_item)
+
+        self.system_menu_item = _icon_menu_item("System integration", "preferences-system")
+        self.system_menu_item.set_submenu(system_menu)
+
+        self.default_item = _icon_check_item("Use as system default output", "audio-card")
+        self.default_item.connect("toggled", self._on_default_toggled)
+
+        self.autostart_item = _icon_check_item("Start automatically on login", "system-run")
+        self.autostart_item.set_active(autostart_enabled())
+        self.autostart_item.connect("toggled", self._on_autostart_toggled)
+
+        self.manual_auto_item = _icon_check_item("Auto-stop manual cast")
+        self.manual_auto_item.connect("toggled", self._on_manual_auto_toggled)
+
+
+        self.cast_item = _icon_menu_item("Cast audio files…", "audio-x-generic")
+        self.cast_item.connect("activate", self._on_cast_file)
+
+        self.cast_folder_item = _icon_menu_item("Cast audio folder…", "folder-open")
+        self.cast_folder_item.connect("activate", self._on_cast_folder)
+
+
+        self.pause_item = _icon_menu_item("Pause", "media-playback-pause")
+        self.pause_item.set_sensitive(False)
+        self.pause_item.connect("activate", self._on_toggle_pause)
+
+        self.prev_item = _icon_menu_item("Previous track", "media-skip-backward")
+        self.prev_item.set_sensitive(False)
+        self.prev_item.connect("activate", lambda *_: self.engine.manual_previous())
+
+        self.next_item = _icon_menu_item("Next track", "media-skip-forward")
+        self.next_item.set_sensitive(False)
+        self.next_item.connect("activate", lambda *_: self.engine.manual_next())
+
+        self.stop_item = _icon_menu_item("Stop cast", "media-playback-stop")
+        self.stop_item.set_sensitive(False)
+        self.stop_item.connect("activate", self._on_cancel_manual)
+
+
+        self.rediscover_item = _icon_menu_item("Rediscover renderer", "view-refresh")
+        self.rediscover_item.connect("activate", lambda *_: self.engine.rediscover())
+
+        self.log_item = _icon_menu_item("Open log file", "text-x-generic")
+        self.log_item.connect("activate", self._on_open_log)
+
+        self.about_item = _icon_menu_item("About", "help-about")
+        self.about_item.connect("activate", self._on_about)
+
+
+        self.quit_item = _icon_menu_item("Quit", "application-exit")
+        self.quit_item.connect("activate", lambda *_: self.quit())
+
+        cast_menu = Gtk.Menu()
+        cast_menu.append(self.cast_item)
+        cast_menu.append(self.cast_folder_item)
+        cast_menu.append(Gtk.SeparatorMenuItem())
+        cast_menu.append(self.manual_auto_item)
+        self.cast_menu_item = _icon_menu_item("Cast", "audio-x-generic")
+        self.cast_menu_item.set_submenu(cast_menu)
+
+        settings_menu = Gtk.Menu()
+        settings_menu.append(self.mode_menu_item)
+        settings_menu.append(self.compat_menu_item)
+        settings_menu.append(self.discovery_menu_item)
+        settings_menu.append(self.system_menu_item)
+        settings_menu.append(Gtk.SeparatorMenuItem())
+        settings_menu.append(self.default_item)
+        settings_menu.append(self.autostart_item)
+        self.settings_menu_item = _icon_menu_item("Settings", "preferences-system")
+        self.settings_menu_item.set_submenu(settings_menu)
+
+        # Full menu: now playing, controls, then grouped application actions.
+        self.menu.append(self.detail_item)
+        self.menu.append(self.properties_item)
+        self.menu.append(self.status_item)
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self.menu.append(self.pause_item)
+        self.menu.append(self.prev_item)
+        self.menu.append(self.next_item)
+        self.menu.append(self.stop_item)
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self.menu.append(self.renderer_item)
+        self.menu.append(self.cast_menu_item)
+        self.menu.append(self.settings_menu_item)
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self.menu.append(self.rediscover_item)
+        self.menu.append(self.log_item)
+        self.menu.append(self.about_item)
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self.menu.append(self.quit_item)
+
+        self.menu.show_all()
+        self.menu.connect("hide", self._on_full_menu_hide)
+
+        # Compact popup shown on left click (StatusIcon backend): playback
+        # controls and current audio info only.
+        self.control_menu = Gtk.Menu()
+        self.compact_status_item = _icon_menu_item("Starting…", "dialog-information")
+        self.compact_status_item.set_sensitive(False)
+        _configure_menu_label(self.compact_status_item, fixed=True)
+        self.compact_detail_item = _icon_menu_item("No audio playing", "audio-x-generic")
+        self.compact_detail_item.set_sensitive(False)
+        _configure_menu_label(self.compact_detail_item, fixed=True, emphasis=True)
+        self.compact_properties_item = _icon_menu_item("No audio properties", "audio-card")
+        self.compact_properties_item.set_sensitive(False)
+        _configure_menu_label(self.compact_properties_item, fixed=True)
+        self.control_menu.append(self.compact_detail_item)
+        self.control_menu.append(self.compact_properties_item)
+        self.control_menu.append(self.compact_status_item)
+        self.control_menu.append(Gtk.SeparatorMenuItem())
+        self.compact_pause_item = _icon_menu_item("Pause", "media-playback-pause")
+        self.compact_pause_item.set_sensitive(False)
+        self.compact_pause_item.connect("activate", self._on_toggle_pause)
+        self.control_menu.append(self.compact_pause_item)
+        self.compact_prev_item = _icon_menu_item("Previous track", "media-skip-backward")
+        self.compact_prev_item.set_sensitive(False)
+        self.compact_prev_item.connect("activate", lambda *_: self.engine.manual_previous())
+        self.control_menu.append(self.compact_prev_item)
+        self.compact_next_item = _icon_menu_item("Next track", "media-skip-forward")
+        self.compact_next_item.set_sensitive(False)
+        self.compact_next_item.connect("activate", lambda *_: self.engine.manual_next())
+        self.control_menu.append(self.compact_next_item)
+        self.compact_stop_item = _icon_menu_item("Stop cast", "media-playback-stop")
+        self.compact_stop_item.set_sensitive(False)
+        self.compact_stop_item.connect("activate", self._on_cancel_manual)
+        self.control_menu.append(self.compact_stop_item)
+        self.control_menu.show_all()
+        self._pause_items = [self.pause_item, self.compact_pause_item]
+        self._prev_items = [self.prev_item, self.compact_prev_item]
+        self._next_items = [self.next_item, self.compact_next_item]
+        self._stop_items = [self.stop_item, self.compact_stop_item]
+
+        # Prefer XApp.StatusIcon (Cinnamon/MATE/XApp hosts): it supports
+        # separate primary (left) and secondary (right) menus.
+        self.xapp_icon = None
+        self._use_xapp = False
+        if XApp is not None:
+            try:
+                self.xapp_icon = XApp.StatusIcon.new_with_name(APP_ID)
+                self.xapp_icon.set_icon_name(_tray_icon_name("audio-speakers"))
+                self.xapp_icon.set_tooltip_text(APP_NAME)
+                self.xapp_icon.set_primary_menu(self.control_menu)
+                self.xapp_icon.set_secondary_menu(self.menu)
+                # XApp opens menus in its default button-release handler.
+                # Release the other popup's grab before that handler runs.
+                self.xapp_icon.connect("button-press-event", self._on_xapp_button)
+                self.xapp_icon.connect("button-release-event", self._on_xapp_button)
+                self.xapp_icon.set_visible(True)
+                self._use_xapp = True
+                LOG.info(
+                    "Using XApp.StatusIcon tray backend "
+                    "(left click controls, right click menu)"
+                )
+            except Exception as exc:
+                LOG.warning("Could not create XApp.StatusIcon: %s", exc)
+                self.xapp_icon = None
+                self._use_xapp = False
+
+        self.status_icon = None
+        self._tray_poll_attempts = 0
+        self._status_backend_logged = False
+        if not self._use_xapp:
+            # Prefer Gtk.StatusIcon when the desktop supports a legacy tray so
+            # left click can open the compact controls while right click opens
+            # the full menu. Otherwise fall back to AppIndicator.
+            self.status_icon = Gtk.StatusIcon()
+            pixbuf = _load_tray_pixbuf("audio-speakers")
+            if pixbuf is not None:
+                self.status_icon.set_from_pixbuf(pixbuf)
+            else:
+                self.status_icon.set_from_icon_name("audio-speakers")
+            self.status_icon.set_tooltip_text(APP_NAME)
+            self.status_icon.connect("activate", self._on_status_activate)
+            self.status_icon.connect("popup-menu", self._on_status_popup_menu)
+            self.status_icon.set_visible(True)
+            GLib.timeout_add(250, self._poll_tray_backend)
+
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._signal_quit)
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._signal_quit)
+
+    def _poll_tray_backend(self) -> bool:
+        if self._quitting:
+            return False
+        if self.status_icon is not None:
+            try:
+                embedded = self.status_icon.is_embedded()
+            except Exception:
+                embedded = False
+            if embedded:
+                self._use_status_icon = True
+                try:
+                    self.indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.PASSIVE)
+                except Exception:
+                    pass
+                if not self._status_backend_logged:
+                    self._status_backend_logged = True
+                    LOG.info(
+                        "Using Gtk.StatusIcon tray backend "
+                        "(left click controls, right click menu)"
+                    )
+                return False
+        self._tray_poll_attempts += 1
+        if not self._use_status_icon and self._tray_poll_attempts == 6:
+            # No legacy tray appeared after 1.5 s: fall back to AppIndicator.
+            try:
+                self.indicator.set_menu(self.menu)
+                self.indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.ACTIVE)
+                LOG.info("Using AppIndicator tray backend")
+            except Exception as exc:
+                LOG.warning("Could not activate AppIndicator: %s", exc)
+        if self._tray_poll_attempts >= 40:
+            if not self._use_status_icon and self.status_icon is not None:
+                self.status_icon.set_visible(False)
+                self.status_icon = None
+            return False
+        return True
+
+    @staticmethod
+    def _close_submenus(menu: Gtk.Menu) -> None:
+        for child in menu.get_children():
+            if not isinstance(child, Gtk.MenuItem):
+                continue
+            submenu = child.get_submenu()
+            if submenu is None:
+                continue
+            TrayApp._close_submenus(submenu)
+            if submenu.get_mapped():
+                submenu.popdown()
+
+    def _on_full_menu_hide(self, *_args) -> None:
+        self._close_submenus(self.menu)
+
+    def _close_other_tray_menu(self, menu: Gtk.Menu) -> None:
+        self._close_submenus(self.menu)
+        self._close_submenus(self.control_menu)
+        other = self.menu if menu is self.control_menu else self.control_menu
+        other.popdown()
+
+    def _on_xapp_button(self, _icon, _x, _y, button, _time, _panel_position) -> None:
+        if button == 1:
+            self._close_submenus(self.menu)
+            self.menu.popdown()
+        elif button == 3:
+            self._close_submenus(self.menu)
+            self._close_submenus(self.control_menu)
+            self.control_menu.popdown()
+
+    def _on_status_activate(self, icon) -> None:
+        LOG.debug("Status icon left click")
+        self._close_other_tray_menu(self.control_menu)
+        if self.control_menu.get_mapped():
+            self.control_menu.popdown()
+            return
+        self.control_menu.popup(
+            None, None, Gtk.StatusIcon.position_menu, icon, 0,
+            Gtk.get_current_event_time(),
+        )
+
+    def _on_status_popup_menu(self, icon, button, activate_time) -> None:
+        LOG.debug("Status icon right click")
+        self._close_other_tray_menu(self.menu)
+        self.menu.popup(
+            None, None, Gtk.StatusIcon.position_menu, icon, button, activate_time,
+        )
+
+    def _signal_quit(self, *_args) -> bool:
+        GLib.idle_add(self._signal_quit_idle)
+        return True
+
+    def _signal_quit_idle(self) -> bool:
+        self.quit()
+        return False
+
+    def _on_engine_state_threadsafe(self, state: UiState) -> None:
+        with self._state_lock:
+            if self._quitting:
+                return
+            self._pending_state = state
+            if not self._state_update_id:
+                self._state_update_id = GLib.idle_add(self._flush_engine_state)
+
+    def _flush_engine_state(self) -> bool:
+        with self._state_lock:
+            state = self._pending_state
+            self._pending_state = None
+            self._state_update_id = 0
+        if state is not None and not self._quitting:
+            self._apply_state(state)
+        return False
+
+    def _on_notify_threadsafe(self, title: str, body: str) -> None:
+        GLib.idle_add(self._show_notification, title, body)
+
+    def _show_notification(self, title: str, body: str) -> bool:
+        if self._quitting:
+            return False
+        icon = self._state.tray_icon if self._state is not None else "audio-speakers"
+        try:
+            subprocess.Popen(
+                ["notify-send", "-a", APP_NAME, "-i", icon, title, body],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as exc:
+            LOG.debug("Could not show notification: %s", exc)
+        return False
+
+    def _apply_state(self, state: UiState) -> bool:
+        previous = self._state
+        if self._quitting or state == previous:
+            return False
+
+        def changed(*fields):
+            return previous is None or any(
+                getattr(previous, field) != getattr(state, field) for field in fields
+            )
+
+        self._updating = True
+        try:
+            status = "Ready to cast" if state.status == "Idle" else state.status
+            if state.manual_playing and state.manual_paused:
+                status = "Paused · Bit-perfect file"
+            for item in (self.status_item, self.compact_status_item):
+                _set_menu_text(item, status)
+            for item in (self.detail_item, self.compact_detail_item):
+                _set_menu_text(item, state.detail or "No audio playing")
+            properties = state.audio_properties or (
+                "Audio properties unavailable" if state.detail else "No audio properties"
+            )
+            for item in (self.properties_item, self.compact_properties_item):
+                _set_menu_text(item, properties)
+            if changed("manual_paused"):
+                for item in self._pause_items:
+                    item.set_label("Resume" if state.manual_paused else "Pause")
+            pause_icon = "media-playback-start" if state.manual_paused else "media-playback-pause"
+            if pause_icon != self._pause_icon:
+                self._pause_icon = pause_icon
+                for item in self._pause_items:
+                    item.set_image(
+                        Gtk.Image.new_from_icon_name(pause_icon, Gtk.IconSize.MENU)
+                    )
+            for items, enabled in (
+                (self._pause_items, state.manual_playing),
+                (self._prev_items, state.manual_playing and state.manual_has_prev),
+                (self._next_items, state.manual_playing and state.manual_has_next),
+                (self._stop_items, state.manual_active),
+            ):
+                for item in items:
+                    if item.get_sensitive() != enabled:
+                        item.set_sensitive(enabled)
+            for field, item in (
+                ("use_default_sink", self.default_item),
+                ("manual_auto_stop", self.manual_auto_item),
+                ("notifications", self.notifications_item),
+                ("restore_default_sink_on_quit", self.restore_sink_item),
+            ):
+                if changed(field):
+                    item.set_active(getattr(state, field))
+            for field, items in (
+                ("mode", self.mode_items),
+                ("startup_delay", self.startup_delay_items),
+                ("tray_icon", self.tray_icon_items),
+                ("discovery_method", self.discovery_method_items),
+                ("discovery_timeout", self.discovery_timeout_items),
+                ("discovery_retry_interval", self.discovery_retry_items),
+                ("compat_codec", self.compat_codec_items),
+                ("compat_bitrate", self.compat_bitrate_items),
+            ):
+                if changed(field):
+                    item = items.get(getattr(state, field))
+                    if item is not None:
+                        item.set_active(True)
+            if state.tray_icon != self._tray_icon:
+                self._tray_icon = state.tray_icon
+                icon_name = TRAY_ICON_FILES.get(state.tray_icon, state.tray_icon)
+                try:
+                    self.indicator.set_icon_full(icon_name, APP_NAME)
+                except Exception:
+                    try:
+                        self.indicator.set_icon(icon_name)
+                    except Exception:
+                        pass
+                if self.xapp_icon is not None:
+                    try:
+                        self.xapp_icon.set_icon_name(_tray_icon_name(state.tray_icon))
+                    except Exception:
+                        pass
+                if self.status_icon is not None:
+                    pixbuf = _load_tray_pixbuf(state.tray_icon)
+                    if pixbuf is not None:
+                        self.status_icon.set_from_pixbuf(pixbuf)
+                    else:
+                        self.status_icon.set_from_icon_name(state.tray_icon)
+            if changed("compat_codec"):
+                for item in self.compat_bitrate_items.values():
+                    item.set_sensitive(state.compat_codec == "opus")
+            if (state.renderers != self._renderer_entries
+                    or (not state.renderers and state.searching != self._renderer_searching)):
+                self._rebuild_renderer_menu(
+                    state.renderers, state.renderer_location, state.searching
+                )
+            elif changed("renderer_location"):
+                self._select_renderer_menu_location(state.renderer_location)
+            self._renderer_searching = state.searching
+            renderer_label = (
+                f"Renderer: {state.renderer}" if state.renderer_location else "Renderer"
+            )
+            _set_menu_text(self.renderer_item, renderer_label, (
+                f"{state.renderer}\n{state.renderer_location}" if state.renderer_location
+                else "Choose a discovered or remembered device"
+            ))
+            _set_menu_text(
+                self.rediscover_item, "Searching…" if state.searching else "Rediscover renderer"
+            )
+            self.rediscover_item.set_sensitive(not state.searching)
+            tooltip = "\n".join(part for part in (
+                APP_NAME, status, state.detail, state.audio_properties,
+                f"Renderer: {state.renderer}" if state.renderer_location else "",
+            ) if part)
+            if tooltip != self._tooltip:
+                self._tooltip = tooltip
+                if self.xapp_icon is not None:
+                    self.xapp_icon.set_tooltip_text(tooltip)
+                if self.status_icon is not None:
+                    self.status_icon.set_tooltip_text(tooltip)
+            if changed("status", "manual_paused"):
+                self.indicator.set_title(f"{APP_NAME} — {status}")
+            self._state = state
+        finally:
+            self._updating = False
+        return False
+
+    def _on_mode_toggled(self, widget: Gtk.CheckMenuItem, mode: str) -> None:
+        if self._updating or not widget.get_active():
+            return
+        self.engine.set_mode(mode)
+
+    def _on_default_toggled(self, widget: Gtk.CheckMenuItem) -> None:
+        if self._updating:
+            return
+        self.engine.set_use_default_sink(bool(widget.get_active()))
+
+    def _on_compat_codec_toggled(self, widget: Gtk.CheckMenuItem, codec: str) -> None:
+        if self._updating or not widget.get_active():
+            return
+        self.engine.set_compat_codec(codec)
+
+    def _on_compat_bitrate_toggled(self, widget: Gtk.CheckMenuItem, bitrate: str) -> None:
+        if self._updating or not widget.get_active():
+            return
+        self.engine.set_compat_bitrate(bitrate)
+
+    def _on_manual_auto_toggled(self, widget: Gtk.CheckMenuItem) -> None:
+        if self._updating:
+            return
+        self.engine.set_manual_auto_stop(bool(widget.get_active()))
+
+    def _on_discovery_method_toggled(self, widget: Gtk.CheckMenuItem, method: str) -> None:
+        if self._updating or not widget.get_active():
+            return
+        self.engine.set_discovery_method(method)
+
+    def _on_discovery_timeout_toggled(self, widget: Gtk.CheckMenuItem, value: float) -> None:
+        if self._updating or not widget.get_active():
+            return
+        self.engine.set_discovery_timeout(value)
+
+    def _on_discovery_retry_toggled(self, widget: Gtk.CheckMenuItem, value: float) -> None:
+        if self._updating or not widget.get_active():
+            return
+        self.engine.set_discovery_retry_interval(value)
+
+    def _on_clear_remembered(self, *_args) -> None:
+        self.engine.clear_remembered_renderers()
+
+    def _prompt_url(self, title: str, initial: str, allow_empty: bool = False) -> Optional[str]:
+        dialog = Gtk.Dialog(title=title)
+        dialog.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Save" if allow_empty else "_Add", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        content = dialog.get_content_area()
+        content.set_spacing(10)
+        content.set_border_width(16)
+        label = Gtk.Label(label="_Device description URL", use_underline=True, xalign=0)
+        entry = Gtk.Entry()
+        entry.set_activates_default(True)
+        entry.set_width_chars(50)
+        entry.set_placeholder_text("http://192.168.1.50:49494/device.xml")
+        entry.set_text(initial)
+        label.set_mnemonic_widget(entry)
+        hint = Gtk.Label(xalign=0)
+        hint.set_line_wrap(True)
+        hint.set_max_width_chars(50)
+        hint.get_style_context().add_class("dim-label")
+
+        def validate(*_args):
+            text = entry.get_text().strip()
+            try:
+                parsed = urllib.parse.urlsplit(text)
+                valid = bool(parsed.scheme in ("http", "https") and parsed.hostname)
+            except ValueError:
+                valid = False
+            valid = valid or (allow_empty and not text)
+            dialog.set_response_sensitive(Gtk.ResponseType.OK, valid)
+            hint.set_text(
+                "Enter an http:// or https:// device description URL."
+                if text and not valid else
+                "Leave empty to return to automatic discovery." if allow_empty else
+                "The device will be checked and saved for future use."
+            )
+
+        entry.connect("changed", validate)
+        content.add(label)
+        content.add(entry)
+        content.add(hint)
+        validate()
+        dialog.show_all()
+        entry.grab_focus()
+        response = dialog.run()
+        text = entry.get_text().strip() if response == Gtk.ResponseType.OK else None
+        dialog.destroy()
+        return text
+
+    def _on_set_manual_url(self, *_args) -> None:
+        initial = self._state.manual_renderer_url if self._state is not None else ""
+        url = self._prompt_url("Manual renderer URL", initial, allow_empty=True)
+        if url is not None:
+            self.engine.set_manual_renderer_url(url)
+
+    def _on_add_renderer_url(self, *_args) -> None:
+        url = self._prompt_url("Add renderer URL", "")
+        if not url:
+            return
+        timeout = max(
+            2.0, self._state.discovery_timeout if self._state is not None else 1.5
+        )
+        self._run_menu_task(
+            self.add_renderer_item, "Checking renderer…",
+            lambda: core.fetch_renderer(url, timeout=timeout),
+            self.engine.add_remembered_renderer, "Could not add renderer",
+        )
+
+    def _run_menu_task(self, item, busy_label: str, task, on_success, error_title: str) -> None:
+        if self._quitting or not item.get_sensitive():
+            return
+        original_label = item.get_label()
+        item.set_label(busy_label)
+        item.set_sensitive(False)
+
+        def finish(result, message):
+            if self._quitting:
+                return False
+            item.set_label(original_label)
+            item.set_sensitive(True)
+            if message is not None:
+                error = Gtk.MessageDialog(
+                    message_type=Gtk.MessageType.ERROR,
+                    buttons=Gtk.ButtonsType.OK,
+                    text=error_title,
+                )
+                error.format_secondary_text(message)
+                error.run()
+                error.destroy()
+            else:
+                on_success(result)
+            return False
+
+        def work():
+            try:
+                result = task()
+            except Exception as exc:
+                GLib.idle_add(finish, None, str(exc))
+            else:
+                GLib.idle_add(finish, result, None)
+
+        threading.Thread(target=work, name="dlna-menu-task", daemon=True).start()
+
+    def _on_notifications_toggled(self, widget: Gtk.CheckMenuItem) -> None:
+        if self._updating:
+            return
+        self.engine.set_notifications(bool(widget.get_active()))
+
+    def _on_restore_sink_toggled(self, widget: Gtk.CheckMenuItem) -> None:
+        if self._updating:
+            return
+        self.engine.set_restore_default_sink_on_quit(bool(widget.get_active()))
+
+    def _on_startup_delay_toggled(self, widget: Gtk.CheckMenuItem, value: float) -> None:
+        if self._updating or not widget.get_active():
+            return
+        self.engine.set_startup_delay(value)
+
+    def _on_tray_icon_toggled(self, widget: Gtk.CheckMenuItem, icon: str) -> None:
+        if self._updating or not widget.get_active():
+            return
+        self.engine.set_tray_icon(icon)
+
+    def _queue_menu_resize(self) -> None:
+        if self.menu.get_mapped() or self.renderer_menu.get_mapped():
+            return
+        self.renderer_menu.queue_resize()
+        self.menu.queue_resize()
+
+    def _rebuild_renderer_menu(
+        self,
+        renderers: Tuple[Tuple[str, str], ...],
+        selected_location: str,
+        searching: bool,
+    ) -> None:
+        self._renderer_entries = renderers
+        self._renderer_searching = searching
+        self.renderer_radio_items = {}
+        self._renderer_no_selection = None
+        old_menu = self.renderer_menu
+        renderer_mapped = old_menu is not None and old_menu.get_mapped()
+        main_mapped = self.menu.get_mapped()
+        if old_menu is not None and not renderer_mapped and not main_mapped:
+            # Reuse the closed menu (keeps DBusMenu hosts in sync).
+            menu = old_menu
+            for child in menu.get_children():
+                menu.remove(child)
+                child.destroy()
+        else:
+            menu = Gtk.Menu()
+        if not renderers:
+            placeholder = _icon_menu_item(
+                "Searching for DLNA devices..." if searching else "No DLNA devices found",
+                "edit-find",
+            )
+            placeholder.connect("activate", lambda *_: self.engine.rediscover())
+            placeholder.set_sensitive(not searching)
+            placeholder.set_tooltip_text(
+                "Looking for devices on your network" if searching else "Click to search again"
+            )
+            menu.append(placeholder)
+            menu.show_all()
+            max_width = 0
+        else:
+            counts: Dict[str, int] = {}
+            for name, _location in renderers:
+                counts[name] = counts.get(name, 0) + 1
+            # GTK will not deactivate the last active radio item. Keep an
+            # invisible group member for the disconnected/unselected state.
+            group = Gtk.RadioMenuItem()
+            group.set_no_show_all(True)
+            group.set_active(True)
+            menu.append(group)
+            self._renderer_no_selection = group
+            max_width = 0
+            for name, location in renderers:
+                label = name
+                if counts.get(name, 0) > 1:
+                    host = urllib.parse.urlsplit(location).netloc or location
+                    label = f"{name} ({host})"
+                item = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+                item.set_use_underline(False)
+                _configure_menu_label(item, chars=56)
+                _set_menu_text(item, label, f"{name}\n{location}")
+                if location == selected_location:
+                    item.set_active(True)
+                item.connect("toggled", self._on_renderer_toggled, location)
+                menu.append(item)
+                self.renderer_radio_items[location] = item
+                item.show_all()
+                _min_width, natural_width = item.get_preferred_width()
+                max_width = max(max_width, natural_width)
+            menu.show_all()
+        if max_width:
+            menu.set_size_request(max_width + 16, -1)
+        else:
+            menu.set_size_request(-1, -1)
+        if menu is not old_menu:
+            if old_menu is not None and renderer_mapped:
+                old_menu.popdown()
+            self.renderer_menu = menu
+            self.renderer_item.set_submenu(menu)
+            if old_menu is not None:
+                old_menu.destroy()
+            if renderer_mapped and main_mapped:
+                # Reopen the submenu at the same place with the new contents.
+                menu.popup_at_widget(
+                    self.renderer_item, Gdk.Gravity.EAST, Gdk.Gravity.NORTH_WEST, None
+                )
+        self._queue_menu_resize()
+
+    def _select_renderer_menu_location(self, location: str) -> None:
+        item = self.renderer_radio_items.get(location, self._renderer_no_selection)
+        if item is not None:
+            item.set_active(True)
+
+    def _on_renderer_toggled(self, widget: Gtk.CheckMenuItem, location: str) -> None:
+        if self._updating or not widget.get_active():
+            return
+        self.engine.select_renderer(location)
+
+    def _on_autostart_toggled(self, widget: Gtk.CheckMenuItem) -> None:
+        if self._updating:
+            return
+        enabled = bool(widget.get_active())
+        if not set_autostart(enabled):
+            self._updating = True
+            try:
+                widget.set_active(not enabled)
+            finally:
+                self._updating = False
+
+    def _on_about(self, *_args) -> None:
+        dialog = Gtk.AboutDialog()
+        dialog.set_program_name(APP_NAME)
+        dialog.set_version(APP_VERSION)
+        dialog.set_comments("Cast bit-perfect audio from this PC to a DLNA renderer.")
+        dialog.set_logo_icon_name("audio-speakers")
+        dialog.set_license_type(Gtk.License.GPL_3_0)
+        dialog.set_wrap_license(True)
+        dialog.connect("response", lambda d, _response: d.destroy())
+        dialog.show_all()
+        dialog.present()
+
+    def _on_cast_file(self, *_args) -> None:
+        dialog = Gtk.FileChooserDialog(
+            title="Cast audio files",
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dialog.set_select_multiple(True)
+        dialog.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Cast", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        audio_filter = Gtk.FileFilter()
+        audio_filter.set_name("Audio files")
+        for extension in sorted(direct.MIME_TYPES):
+            # Gtk.FileFilter patterns are case-sensitive.
+            pattern = "*" + "".join(
+                f"[{char.lower()}{char.upper()}]" if char.isalpha() else char
+                for char in extension
+            )
+            audio_filter.add_pattern(pattern)
+        dialog.add_filter(audio_filter)
+        all_filter = Gtk.FileFilter()
+        all_filter.set_name("All files")
+        all_filter.add_pattern("*")
+        dialog.add_filter(all_filter)
+        response = dialog.run()
+        filenames = dialog.get_filenames() if response == Gtk.ResponseType.OK else []
+        dialog.destroy()
+        if filenames:
+            self.engine.request_manual_files(filenames)
+
+    def _on_cast_folder(self, *_args) -> None:
+        dialog = Gtk.FileChooserDialog(
+            title="Cast audio folder",
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+        )
+        dialog.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Cast", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        response = dialog.run()
+        folder = dialog.get_filename() if response == Gtk.ResponseType.OK else None
+        dialog.destroy()
+        if not folder:
+            return
+        def on_files(files):
+            if not files:
+                message = Gtk.MessageDialog(
+                    message_type=Gtk.MessageType.INFO,
+                    buttons=Gtk.ButtonsType.OK,
+                    text="No audio files found",
+                )
+                message.format_secondary_text(f"No supported audio files in {folder}")
+                message.run()
+                message.destroy()
+                return
+            self.engine.request_manual_files([str(path) for path in files])
+
+        self._run_menu_task(
+            self.cast_folder_item, "Scanning folder…",
+            lambda: collect_audio_files(Path(folder)), on_files, "Could not read folder",
+        )
+
+    def _on_toggle_pause(self, *_args) -> None:
+        self.engine.toggle_manual_pause()
+
+    def _on_cancel_manual(self, *_args) -> None:
+        self.engine.cancel_manual_file()
+
+    def _on_open_log(self, *_args) -> None:
+        try:
+            Gtk.show_uri(None, LOG_FILE.as_uri(), Gdk.CURRENT_TIME)
+        except Exception as exc:
+            LOG.debug("Could not open log file: %s", exc)
+
+    def run(self) -> None:
+        self.engine.start()
+        try:
+            Gtk.main()
+        finally:
+            self.engine.stop()
+
+    def quit(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        with self._state_lock:
+            self._pending_state = None
+            if self._state_update_id:
+                GLib.source_remove(self._state_update_id)
+                self._state_update_id = 0
+        # Leave the GTK loop promptly; run() waits for cleanup afterwards.
+        self.engine.stop(wait=False)
+        Gtk.main_quit()
+
+
+# ── Logging / main ────────────────────────────────────────────────────────────
+
+def setup_logging(debug: bool) -> None:
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            LOG_FILE, maxBytes=1_000_000, backupCount=2, encoding="utf-8"
+        )
+    except Exception:
+        handler = logging.StreamHandler(sys.stderr)
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    handler.setFormatter(formatter)
+    LOG.setLevel(logging.DEBUG if debug else logging.INFO)
+    LOG.handlers.clear()
+    LOG.addHandler(handler)
+    LOG.propagate = False
+
+
+def run_headless(debug: bool) -> int:
+    stop = threading.Event()
+    state_holder = {}
+
+    def on_state(state: UiState) -> None:
+        state_holder["state"] = state
+        print(f"[{state.mode}] {state.renderer} | {state.status} | {state.detail}", flush=True)
+
+    def handle_signal(*_args):
+        stop.set()
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+    engine = Engine(on_state)
+    engine.start()
+    try:
+        while not stop.wait(0.5):
+            pass
+    finally:
+        engine.stop()
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Bitperfect DLNA GTK tray app")
+    parser.add_argument("--debug", action="store_true", help="enable debug logging")
+    parser.add_argument("--no-tray", action="store_true", help="run the engine only (for debugging)")
+    args = parser.parse_args()
+
+    setup_logging(args.debug)
+    if args.no_tray:
+        return run_headless(args.debug)
+
+    # Single instance.
+    lock_path = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "bitperfect-dlna.lock"
+    lock_file = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("Bitperfect DLNA is already running", file=sys.stderr)
+        return 0
+
+    install_user_icons()
+    app = TrayApp()
+    app.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
