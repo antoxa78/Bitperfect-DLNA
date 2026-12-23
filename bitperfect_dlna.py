@@ -811,6 +811,13 @@ class Engine:
         self.manual_deadline = 0.0
         self.manual_cancel_requested = False
         self._manual_audio_properties: Dict[str, object] = {}
+        # Gapless next track, pre-queued on the renderer via
+        # SetNextAVTransportURI. Holds the prepared source, its FileServer
+        # (kept alive across the boundary), URL and display metadata.
+        # manual_next_unsupported latches per renderer session when
+        # SetNext fails, so polling falls back to STOPPED-advance.
+        self.manual_next: Optional[dict] = None
+        self.manual_next_unsupported = False
 
         self.status_text = "Starting…"
         self.status_detail = ""
@@ -1277,6 +1284,9 @@ class Engine:
             LOG.debug("Renderer error: %s", reason)
         self.renderer = None
         self.renderer_last_try = time.monotonic()
+        # A different renderer may support SetNext even if this one
+        # did not; re-probe gapless on the next session.
+        self.manual_next_unsupported = False
 
     def _call(self, renderer: core.Renderer, action: str, args: dict, timeout: float = 3.0) -> str:
         return core.soap_call(
@@ -1736,6 +1746,7 @@ class Engine:
                 self.manual_server.shutdown()
             except Exception:
                 pass
+        self._drop_manual_next()
         if self.manual_active:
             LOG.info("Released manual cast %s", self.manual_title)
         self.manual_active = False
@@ -1750,7 +1761,11 @@ class Engine:
         self.manual_cancel_requested = False
         self._manual_audio_properties = {}
 
-    def _start_manual(self, renderer: core.Renderer, raw_path: str) -> None:
+    def _prepare_manual(self, renderer: core.Renderer, raw_path: str) -> dict:
+        """Resolve a manual source and start its FileServer, without
+        touching the renderer. Used for the current track and for the
+        gapless next track, whose server must be alive before the
+        boundary so the renderer can preload it."""
         normalized = direct.normalize_input(raw_path)
         if normalized is None:
             raise RuntimeError(f"unsupported source: {raw_path}")
@@ -1782,31 +1797,189 @@ class Engine:
             album = ""
             duration_ms = 0
             display = title
-        try:
-            self._ensure_volume(renderer)
-            self._call(renderer, "SetAVTransportURI", {
-                "InstanceID": "0",
-                "CurrentURI": url,
-                "CurrentURIMetaData": direct.didl_lite(url, mime, title, artist, album, duration_ms),
-            })
-            self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
-        except Exception:
-            if server is not None:
-                server.shutdown()
-            raise
-        self.manual_server = server
-        self.manual_url = url
-        self.manual_title = display
-        self.manual_source = raw_path
-        self.manual_path = Path(value) if kind == "file" else None
+        return {
+            "source": raw_path,
+            "kind": kind,
+            "value": value,
+            "server": server,
+            "url": url,
+            "mime": mime,
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "duration_ms": duration_ms,
+            "display": display,
+            "audio_props": audio_props,
+        }
+
+    @staticmethod
+    def _shutdown_prepared(prepared: Optional[dict]) -> None:
+        if prepared is not None and prepared.get("server") is not None:
+            try:
+                prepared["server"].shutdown()
+            except Exception:
+                pass
+
+    def _adopt_manual(self, prepared: dict) -> None:
+        """Make a prepared source the current manual track."""
+        self.manual_server = prepared["server"]
+        self.manual_url = prepared["url"]
+        self.manual_title = prepared["display"]
+        self.manual_source = prepared["source"]
+        self.manual_path = (
+            Path(prepared["value"]) if prepared["kind"] == "file" else None
+        )
         self.manual_active = True
         self.manual_paused = False
         self.manual_seen_active = False
         self.manual_deadline = time.monotonic() + 10.0
         self.manual_cancel_requested = False
-        self._manual_audio_properties = audio_props
-        LOG.info("Manual cast: %s -> %s", display, url)
-        self._notify("Casting file", f"{display} → {renderer.friendly_name}")
+        self._manual_audio_properties = prepared["audio_props"]
+
+    def _start_manual(self, renderer: core.Renderer, raw_path: str) -> None:
+        prepared = self._prepare_manual(renderer, raw_path)
+        try:
+            self._ensure_volume(renderer)
+            self._call(renderer, "SetAVTransportURI", {
+                "InstanceID": "0",
+                "CurrentURI": prepared["url"],
+                "CurrentURIMetaData": direct.didl_lite(
+                    prepared["url"], prepared["mime"], prepared["title"],
+                    prepared["artist"], prepared["album"],
+                    prepared["duration_ms"],
+                ),
+            })
+            self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+        except Exception:
+            self._shutdown_prepared(prepared)
+            raise
+        self._adopt_manual(prepared)
+        LOG.info("Manual cast: %s -> %s", prepared["display"], prepared["url"])
+        self._notify(
+            "Casting file",
+            f"{prepared['display']} → {renderer.friendly_name}",
+        )
+        self._queue_manual_next(renderer)
+
+    # ── Manual gapless (SetNextAVTransportURI) ───────────────────────────
+
+    def _drop_manual_next(self) -> None:
+        self._shutdown_prepared(self.manual_next)
+        self.manual_next = None
+
+    def _clear_manual_next(self, renderer: core.Renderer) -> None:
+        """Withdraw a queued next track: empty NextURI on the renderer
+        plus local server shutdown. Best-effort; local state is dropped
+        even if the renderer does not answer."""
+        if self.manual_next is None:
+            return
+        try:
+            self._call(renderer, "SetNextAVTransportURI", {
+                "InstanceID": "0",
+                "NextURI": "",
+                "NextURIMetaData": "",
+            }, timeout=2.0)
+        except Exception as exc:
+            LOG.debug("Clearing gapless next failed: %s", exc)
+        self._drop_manual_next()
+
+    def _queue_manual_next(self, renderer: core.Renderer) -> None:
+        """Pre-queue manual_queue[0] on the renderer for a gapless
+        transition. The track stays in manual_queue until the boundary;
+        manual_next only holds its prepared server/URL. Any failure
+        latches manual_next_unsupported and polling falls back to the
+        old STOPPED-advance behavior."""
+        if (
+            self.manual_next_unsupported
+            or self.manual_next is not None
+            or not self.manual_active
+            or not self.manual_queue
+        ):
+            return
+        raw_path = self.manual_queue[0]
+        try:
+            prepared = self._prepare_manual(renderer, raw_path)
+        except Exception as exc:
+            # Unreadable next file: leave it queued; STOPPED-advance will
+            # surface the error when its turn comes, as before.
+            LOG.warning("Gapless next prepare failed for %s: %s", raw_path, exc)
+            return
+        if prepared["url"] == self.manual_url:
+            # Same URI reads as a metadata update on renderers, not a
+            # queued replay; do not pretend this is gapless.
+            self._shutdown_prepared(prepared)
+            return
+        try:
+            self._call(renderer, "SetNextAVTransportURI", {
+                "InstanceID": "0",
+                "NextURI": prepared["url"],
+                "NextURIMetaData": direct.didl_lite(
+                    prepared["url"], prepared["mime"], prepared["title"],
+                    prepared["artist"], prepared["album"],
+                    prepared["duration_ms"],
+                ),
+            })
+        except Exception as exc:
+            LOG.warning(
+                "SetNextAVTransportURI failed (%s); "
+                "falling back to stop-and-advance queue", exc,
+            )
+            self._shutdown_prepared(prepared)
+            self.manual_next_unsupported = True
+            return
+        self.manual_next = prepared
+        LOG.info(
+            "Gapless next queued: %s -> %s",
+            prepared["display"], prepared["url"],
+        )
+
+    def _sync_manual_next(self, renderer: core.Renderer) -> None:
+        """Reconcile the queued next track with manual_queue after queue
+        edits (next/previous requests, new cast list): replace it when
+        the head changed, withdraw it when the queue emptied, queue it
+        when one appeared."""
+        if self.manual_next is not None:
+            head = self.manual_queue[0] if self.manual_queue else None
+            if head is None:
+                self._clear_manual_next(renderer)
+            elif head != self.manual_next["source"]:
+                self._clear_manual_next(renderer)
+                self._queue_manual_next(renderer)
+        else:
+            self._queue_manual_next(renderer)
+
+    def _promote_manual_next(self, renderer: core.Renderer) -> bool:
+        """The renderer transitioned to the queued next URI: promote it
+        to current without SetAV/Play, retire the old server, and queue
+        the following track. Returns False if there is nothing queued."""
+        prepared = self.manual_next
+        if prepared is None:
+            return False
+        self.manual_next = None
+        if self.manual_queue and self.manual_queue[0] == prepared["source"]:
+            self.manual_queue.pop(0)
+        if self.manual_source:
+            self.manual_history.append(self.manual_source)
+        old_server = self.manual_server
+        self._adopt_manual(prepared)
+        # The renderer is already playing this URI; do not restart the
+        # startup deadline logic as if it were a fresh cast.
+        self.manual_seen_active = True
+        if old_server is not None:
+            try:
+                old_server.shutdown()
+            except Exception:
+                pass
+        LOG.info(
+            "Gapless transition: %s -> %s",
+            prepared["display"], prepared["url"],
+        )
+        self._notify(
+            "Casting file",
+            f"{prepared['display']} → {renderer.friendly_name}",
+        )
+        self._queue_manual_next(renderer)
+        return True
 
     def _poll_manual(self, renderer: core.Renderer) -> None:
         if not self.manual_active:
@@ -1827,6 +2000,9 @@ class Engine:
                 if self.manual_source:
                     self.manual_history.append(self.manual_source)
                 LOG.info("Manual next: %s", next_path)
+                # A queued gapless next for this same track is superseded
+                # by the explicit jump; _release_manual drops its server
+                # and _start_manual re-queues whatever follows.
                 self._release_manual(renderer, stop=False)
                 self._start_manual(renderer, next_path)
             return
@@ -1848,7 +2024,30 @@ class Engine:
                 self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
                 self.manual_paused = False
             return
-        state, _uri = self._state_and_uri(renderer)
+        state, uri = self._state_and_uri(renderer)
+        if (
+            self.manual_next is not None
+            and uri == self.manual_next["url"]
+            and uri != self.manual_url
+        ):
+            # Gapless boundary crossed: the renderer is already on the
+            # queued track. Promote locally; no SetAV/Play from here.
+            self._promote_manual_next(renderer)
+            return
+        if (
+            self.manual_next is not None
+            and state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK")
+            and uri
+            and uri != self.manual_url
+            and uri != self.manual_next["url"]
+        ):
+            # Something else took over the renderer; our queued next is
+            # stale. Drop it locally without fighting for the transport.
+            LOG.info("Renderer URI changed externally; dropping gapless next")
+            self._drop_manual_next()
+        # Queue may have been edited (new cast list, next/previous);
+        # keep the renderer's queued next in sync with the head.
+        self._sync_manual_next(renderer)
         if state == "PAUSED_PLAYBACK":
             self.manual_paused = True
         elif state == "PLAYING":

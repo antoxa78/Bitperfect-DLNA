@@ -212,6 +212,189 @@ class EngineTests(unittest.TestCase):
         self.engine._publish()
         self.assertEqual(self.states[-1].audio_properties, "")
 
+    # ── Manual gapless (SetNextAVTransportURI) ───────────────────────────
+
+    def _gapless_setup(self, tmp, names=("one.flac", "two.flac", "three.flac")):
+        """Start a manual cast of names[0] with the rest queued, using
+        fake FileServers with distinct ports/URLs per track."""
+        paths = []
+        for name in names:
+            path = Path(tmp) / name
+            path.write_bytes(b"audio")
+            paths.append(str(path))
+        servers = {}
+
+        def make_server(path, mime, port):
+            server = Mock()
+            server.port = 20000 + len(servers)
+            server.track_path = f"/track/{path.name}"
+            servers[path.name] = server
+            return server
+
+        metadata = {
+            "title": "Track", "artist": "Artist", "album": "Album",
+            "duration_ms": 1000, "codec": "FLAC", "sample_rate": 44100,
+            "bit_depth": 16, "bitrate_kbps": 1411,
+        }
+        self.engine._ensure_volume = Mock()
+        self.engine._call = Mock(return_value="")
+        self.engine.manual_queue = list(paths[1:])
+        patchers = (
+            patch.object(direct, "FileServer", side_effect=make_server),
+            patch.object(direct, "probe_metadata", return_value=metadata),
+            patch.object(core, "local_ip_for", return_value="127.0.0.1"),
+        )
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.engine._start_manual(renderer(), paths[0])
+        return paths, servers
+
+    def _calls(self, action):
+        return [
+            call for call in self.engine._call.call_args_list
+            if call.args[1] == action
+        ]
+
+    def test_gapless_next_is_queued_after_play(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, servers = self._gapless_setup(tmp)
+            actions = [call.args[1] for call in self.engine._call.call_args_list]
+            self.assertEqual(
+                actions,
+                ["SetAVTransportURI", "Play", "SetNextAVTransportURI"],
+            )
+            next_args = self._calls("SetNextAVTransportURI")[0].args[2]
+            self.assertEqual(
+                next_args["NextURI"], "http://127.0.0.1:20001/track/two.flac"
+            )
+            self.assertIn("two.flac", next_args["NextURIMetaData"])
+            # Next stays queued locally until the boundary.
+            self.assertEqual(self.engine.manual_queue, paths[1:])
+            self.assertIsNotNone(self.engine.manual_next)
+            servers["two.flac"].start.assert_called_once()
+            servers["two.flac"].shutdown.assert_not_called()
+
+    def test_gapless_transition_promotes_and_queues_following(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, servers = self._gapless_setup(tmp)
+            self.engine.manual_seen_active = True
+            self.engine._call.reset_mock()
+            self.engine._state_and_uri = Mock(return_value=(
+                "PLAYING", "http://127.0.0.1:20001/track/two.flac",
+            ))
+            self.engine._poll_manual(renderer())
+            # Promoted without SetAV/Play; following track queued.
+            actions = [call.args[1] for call in self.engine._call.call_args_list]
+            self.assertEqual(actions, ["SetNextAVTransportURI"])
+            next_args = self._calls("SetNextAVTransportURI")[0].args[2]
+            self.assertEqual(
+                next_args["NextURI"], "http://127.0.0.1:20002/track/three.flac"
+            )
+            self.assertEqual(self.engine.manual_source, paths[1])
+            self.assertEqual(self.engine.manual_history, [paths[0]])
+            self.assertEqual(self.engine.manual_queue, [paths[2]])
+            self.assertEqual(self.engine.manual_title, "two.flac")
+            servers["one.flac"].shutdown.assert_called_once()
+            servers["two.flac"].shutdown.assert_not_called()
+
+    def test_gapless_last_track_queues_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._gapless_setup(tmp, names=("only.flac",))
+            self.assertEqual(self._calls("SetNextAVTransportURI"), [])
+            self.assertIsNone(self.engine.manual_next)
+
+    def test_gapless_setnext_failure_falls_back_to_stopped_advance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, servers = self._gapless_setup(tmp, names=("one.flac", "two.flac"))
+            # Rewind: simulate SetNext having failed during start.
+            self.engine._drop_manual_next()
+            self.engine.manual_next_unsupported = True
+            self.engine.manual_seen_active = True
+            self.engine._call.reset_mock()
+            self.engine._state_and_uri = Mock(return_value=(
+                "STOPPED", "http://127.0.0.1:20000/track/one.flac",
+            ))
+            self.engine._poll_manual(renderer())
+            actions = [call.args[1] for call in self.engine._call.call_args_list]
+            self.assertEqual(actions, ["SetAVTransportURI", "Play"])
+            self.assertEqual(self.engine.manual_source, paths[1])
+            self.assertEqual(self.engine.manual_queue, [])
+            # Unsupported latch: no further SetNext attempts this session.
+            self.assertEqual(self._calls("SetNextAVTransportURI"), [])
+
+    def test_gapless_setnext_error_latches_unsupported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for name in ("one.flac", "two.flac"):
+                path = Path(tmp) / name
+                path.write_bytes(b"audio")
+                paths.append(str(path))
+            server = Mock()
+            server.port = 20000
+            server.track_path = "/track/one.flac"
+            metadata = {
+                "title": "Track", "artist": "", "album": "",
+                "duration_ms": 1000, "codec": "FLAC", "sample_rate": 44100,
+                "bit_depth": 16, "bitrate_kbps": 1411,
+            }
+            self.engine._ensure_volume = Mock()
+
+            def call(_renderer, action, _args, timeout=3.0):
+                if action == "SetNextAVTransportURI":
+                    raise RuntimeError("UPnP error 401")
+                return ""
+
+            self.engine._call = Mock(side_effect=call)
+            self.engine.manual_queue = [paths[1]]
+            with patch.object(direct, "FileServer", return_value=server), \
+                    patch.object(direct, "probe_metadata", return_value=metadata), \
+                    patch.object(core, "local_ip_for", return_value="127.0.0.1"):
+                self.engine._start_manual(renderer(), paths[0])
+            # Playback started despite the SetNext failure.
+            self.assertTrue(self.engine.manual_active)
+            self.assertIsNone(self.engine.manual_next)
+            self.assertTrue(self.engine.manual_next_unsupported)
+            self.assertEqual(self.engine.manual_queue, [paths[1]])
+
+    def test_gapless_queue_edit_replaces_and_clears_next(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, servers = self._gapless_setup(tmp)
+            self.engine.manual_seen_active = True
+            self.engine._call.reset_mock()
+            self.engine._state_and_uri = Mock(return_value=(
+                "PLAYING", "http://127.0.0.1:20000/track/one.flac",
+            ))
+            # Head replaced: old next withdrawn (empty NextURI), new queued.
+            self.engine.manual_queue = [paths[2]]
+            self.engine._poll_manual(renderer())
+            next_calls = self._calls("SetNextAVTransportURI")
+            self.assertEqual(len(next_calls), 2)
+            self.assertEqual(next_calls[0].args[2]["NextURI"], "")
+            self.assertEqual(
+                next_calls[1].args[2]["NextURI"],
+                "http://127.0.0.1:20002/track/three.flac",
+            )
+            servers["two.flac"].shutdown.assert_called_once()
+            # Queue emptied: next withdrawn, nothing re-queued.
+            self.engine._call.reset_mock()
+            self.engine.manual_queue = []
+            self.engine._poll_manual(renderer())
+            next_calls = self._calls("SetNextAVTransportURI")
+            self.assertEqual(len(next_calls), 1)
+            self.assertEqual(next_calls[0].args[2]["NextURI"], "")
+            self.assertIsNone(self.engine.manual_next)
+            servers["three.flac"].shutdown.assert_called_once()
+
+    def test_gapless_release_shuts_down_next_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _paths, servers = self._gapless_setup(tmp)
+            self.engine._release_manual(renderer(), stop=True)
+            servers["one.flac"].shutdown.assert_called_once()
+            servers["two.flac"].shutdown.assert_called_once()
+            self.assertIsNone(self.engine.manual_next)
+            self.assertFalse(self.engine.manual_active)
+
     def test_compatibility_stream_properties_follow_settings(self):
         self.engine.compat_active = True
         self.settings["compat_codec"] = "flac"
