@@ -330,9 +330,18 @@ class EngineTests(unittest.TestCase):
                 path = Path(tmp) / name
                 path.write_bytes(b"audio")
                 paths.append(str(path))
-            server = Mock()
-            server.port = 20000
-            server.track_path = "/track/one.flac"
+            # Distinct server (port/path) per track: with one shared mock
+            # the next URL equals the current URL, the same-URI guard
+            # skips SetNext entirely, and unsupported never latches.
+            servers = {}
+
+            def make_server(path, mime, port):
+                server = Mock()
+                server.port = 20000 + len(servers)
+                server.track_path = f"/track/{path.name}"
+                servers[path.name] = server
+                return server
+
             metadata = {
                 "title": "Track", "artist": "", "album": "",
                 "duration_ms": 1000, "codec": "FLAC", "sample_rate": 44100,
@@ -347,7 +356,7 @@ class EngineTests(unittest.TestCase):
 
             self.engine._call = Mock(side_effect=call)
             self.engine.manual_queue = [paths[1]]
-            with patch.object(direct, "FileServer", return_value=server), \
+            with patch.object(direct, "FileServer", side_effect=make_server), \
                     patch.object(direct, "probe_metadata", return_value=metadata), \
                     patch.object(core, "local_ip_for", return_value="127.0.0.1"):
                 self.engine._start_manual(renderer(), paths[0])
