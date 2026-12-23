@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tiny shared state file so a manual DLNA cast can temporarily pause the fooyin bridge."""
+"""Tiny shared state file so an external manual DLNA cast can pause the tray engine."""
 
 from __future__ import annotations
 

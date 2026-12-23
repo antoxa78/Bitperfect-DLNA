@@ -56,15 +56,50 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dlna_cast_file as direct  # noqa: E402
 import dlna_cast_state as cast_state  # noqa: E402
 import dlna_pulse_cast as core  # noqa: E402
-from fooyin_dlna_bridge import (  # noqa: E402
-    format_seek_target,
-    guess_url_mime,
-    normalize_track_url,
-)
+def normalize_track_url(raw: str) -> Optional[Tuple[str, object]]:
+    """Return ('url', http_url) or ('file', Path) for an MPRIS xesam:url.
+
+    Some players report radio entries as ``file:https://…`` (and local files
+    as ``file:///…``), so the http(s) form must be checked before the file
+    scheme.
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("file:http://") or raw.startswith("file:https://"):
+        return "url", raw[len("file:"):]
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme in ("http", "https"):
+        return "url", raw
+    if parsed.scheme == "file":
+        path = parsed.path
+        if not path:
+            rest = raw[len("file:"):]
+            if rest.startswith("//"):
+                rest = rest[2:]
+                slash = rest.find("/")
+                path = rest[slash:] if slash >= 0 else rest
+            else:
+                path = rest
+        return "file", Path(urllib.parse.unquote(path))
+    if not parsed.scheme:
+        return "file", Path(raw)
+    return None
+
+
+def format_seek_target(ms: int) -> str:
+    ms = max(0, int(ms))
+    return f"{ms // 3_600_000:02d}:{(ms // 60_000) % 60:02d}:{(ms // 1000) % 60:02d}.{ms % 1000:03d}"
+
+
+def guess_url_mime(url: str) -> str:
+    suffix = Path(urllib.parse.urlsplit(url).path).suffix.lower()
+    return direct.MIME_TYPES.get(suffix, "audio/mpeg")
+
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -420,15 +455,21 @@ class PulseOutputs:
                     pass
         return sinks
 
-    def sink_index(self, name: str) -> Optional[int]:
+    def sink_index_map(self) -> Dict[str, int]:
+        indices: Dict[str, int] = {}
         for index, sink_name in self.short_sinks():
-            if sink_name == name:
-                return index
-        return None
+            indices.setdefault(sink_name, index)
+        return indices
 
-    def _ensure_sink_locked(self, name: str, description: str) -> None:
-        if self.sink_index(name) is not None:
-            return
+    def sink_index(self, name: str) -> Optional[int]:
+        return self.sink_index_map().get(name)
+
+    def _ensure_sink_locked(
+        self, name: str, description: str,
+        indices: Optional[Dict[str, int]] = None,
+    ) -> bool:
+        if (name in indices) if indices is not None else (self.sink_index(name) is not None):
+            return False
         res = self.pactl(
             "load-module", "module-null-sink",
             f"sink_name={name}",
@@ -440,11 +481,16 @@ class PulseOutputs:
         if module_id:
             self.module_ids[name] = module_id
         LOG.info("Created PulseAudio sink %s (%s)", name, description)
+        return True
 
-    def ensure_sinks(self) -> None:
+    def ensure_sinks(self) -> Dict[str, int]:
         with self.lock:
-            self._ensure_sink_locked(COMPAT_SINK, COMPAT_DESC)
-            self._ensure_sink_locked(SILENT_SINK, SILENT_DESC)
+            indices = self.sink_index_map()
+            created = self._ensure_sink_locked(COMPAT_SINK, COMPAT_DESC, indices)
+            created = self._ensure_sink_locked(SILENT_SINK, SILENT_DESC, indices) or created
+            if created:
+                indices = self.sink_index_map()
+            return indices
 
     def _sink_inputs_locked(self) -> List[dict]:
         res = self.pactl("list", "sink-inputs")
@@ -479,14 +525,22 @@ class PulseOutputs:
         low = app.strip().lower()
         return low in mpris_names or self._norm_app(low) in mpris_names
 
-    def route_mpris_inputs(self, mpris_names: Set[str], mode: str) -> None:
+    def route_mpris_inputs(
+        self, mpris_names: Set[str], mode: str,
+        sink_indices: Optional[Dict[str, int]] = None,
+        inputs: Optional[List[dict]] = None,
+    ) -> Optional[List[dict]]:
         with self.lock:
+            if sink_indices is None:
+                sink_indices = self.sink_index_map()
             target_name = SILENT_SINK if mode in ("auto", "bitperfect") else COMPAT_SINK
-            target_idx = self.sink_index(target_name)
-            silent_idx = self.sink_index(SILENT_SINK)
+            target_idx = sink_indices.get(target_name)
+            silent_idx = sink_indices.get(SILENT_SINK)
             if target_idx is None:
-                return
-            for inp in self._sink_inputs_locked():
+                return inputs
+            if inputs is None:
+                inputs = self._sink_inputs_locked()
+            for inp in inputs:
                 app = inp["app"].strip().lower()
                 is_mpris = self._is_mpris_app(app, mpris_names)
                 if not is_mpris and silent_idx is not None and inp["sink_index"] == silent_idx and target_name != SILENT_SINK:
@@ -494,15 +548,26 @@ class PulseOutputs:
                 if not is_mpris:
                     continue
                 if inp["sink_index"] != target_idx:
-                    self.pactl("move-sink-input", str(inp["id"]), target_name)
+                    res = self.pactl("move-sink-input", str(inp["id"]), target_name)
+                    if res.returncode == 0:
+                        inp["sink_index"] = target_idx
+            return inputs
 
-    def compat_inputs(self, ignored_names: Set[str]) -> List[dict]:
+    def compat_inputs(
+        self, ignored_names: Set[str],
+        sink_indices: Optional[Dict[str, int]] = None,
+        inputs: Optional[List[dict]] = None,
+    ) -> List[dict]:
         with self.lock:
-            compat_idx = self.sink_index(COMPAT_SINK)
+            if sink_indices is None:
+                sink_indices = self.sink_index_map()
+            compat_idx = sink_indices.get(COMPAT_SINK)
             if compat_idx is None:
                 return []
+            if inputs is None:
+                inputs = self._sink_inputs_locked()
             active = []
-            for inp in self._sink_inputs_locked():
+            for inp in inputs:
                 if inp["sink_index"] != compat_idx:
                     continue
                 app = inp["app"].strip().lower()
@@ -513,8 +578,9 @@ class PulseOutputs:
 
     def move_other_inputs_to_compat(self, mpris_names: Set[str]) -> None:
         with self.lock:
-            compat_idx = self.sink_index(COMPAT_SINK)
-            silent_idx = self.sink_index(SILENT_SINK)
+            sink_indices = self.sink_index_map()
+            compat_idx = sink_indices.get(COMPAT_SINK)
+            silent_idx = sink_indices.get(SILENT_SINK)
             if compat_idx is None:
                 return
             for inp in self._sink_inputs_locked():
@@ -604,6 +670,16 @@ class MprisMonitor:
         )
         return result.unpack()[0]
 
+    def _get_all(self, bus_name: str, interface: str) -> dict:
+        result = self.bus.call_sync(
+            bus_name, MPRIS_PATH,
+            "org.freedesktop.DBus.Properties", "GetAll",
+            GLib.Variant("(s)", (interface,)),
+            GLib.VariantType("(a{sv})"),
+            Gio.DBusCallFlags.NONE, 600, None,
+        )
+        return result.unpack()[0]
+
     def poll(self) -> List[dict]:
         try:
             names_result = self.bus.call_sync(
@@ -633,11 +709,17 @@ class MprisMonitor:
                     identity = suffix
                 self.identity_cache[bus_name] = identity
             try:
-                status = str(self._get(bus_name, PLAYER_IFACE, "PlaybackStatus"))
-                metadata = self._get(bus_name, PLAYER_IFACE, "Metadata") or {}
-                position = int(self._get(bus_name, PLAYER_IFACE, "Position") or 0)
+                properties = self._get_all(bus_name, PLAYER_IFACE)
+                status = str(properties.get("PlaybackStatus") or "")
+                metadata = properties.get("Metadata") or {}
+                position = int(properties.get("Position") or 0)
             except Exception:
-                continue
+                try:
+                    status = str(self._get(bus_name, PLAYER_IFACE, "PlaybackStatus"))
+                    metadata = self._get(bus_name, PLAYER_IFACE, "Metadata") or {}
+                    position = int(self._get(bus_name, PLAYER_IFACE, "Position") or 0)
+                except Exception:
+                    continue
             players.append({
                 "bus": bus_name,
                 "suffix": suffix,
@@ -745,6 +827,7 @@ class UiState:
 
 class Engine:
     TICK_SECONDS = 0.35
+    RENDERER_FAILURE_GRACE_SECONDS = 10.0
 
     def __init__(self, on_state, on_notify=None):
         self.on_state = on_state
@@ -768,6 +851,7 @@ class Engine:
         self._pending_renderer_location: Optional[str] = None
         self._default_initialized = False
         self._last_state: Optional[UiState] = None
+        self._renderer_failure_since: Optional[float] = None
 
         self.renderer: Optional[core.Renderer] = None
         self.renderers: List[core.Renderer] = []
@@ -787,6 +871,7 @@ class Engine:
         self.mpris_player_bus: Optional[str] = None
         self.mpris_hist: Optional[dict] = None
         self._mpris_audio_properties: Dict[str, object] = {}
+        self._stream_properties_cache: Dict[str, Dict[str, object]] = {}
 
         # Compatibility system-audio cast
         self.compat_server: Optional[core.StreamServer] = None
@@ -1266,6 +1351,7 @@ class Engine:
         previous = self.renderer
         self.renderer = chosen
         if previous is None or (previous.udn or previous.location) != (chosen.udn or chosen.location):
+            self._renderer_failure_since = None
             self._notify("Renderer connected", chosen.friendly_name)
         core._save_cached_location(chosen.location)
         with self._lock:
@@ -1284,9 +1370,24 @@ class Engine:
             LOG.debug("Renderer error: %s", reason)
         self.renderer = None
         self.renderer_last_try = time.monotonic()
+        self._renderer_failure_since = None
         # A different renderer may support SetNext even if this one
         # did not; re-probe gapless on the next session.
         self.manual_next_unsupported = False
+
+    def _handle_renderer_error(self, exc: Exception) -> None:
+        now = time.monotonic()
+        if self._renderer_failure_since is None:
+            self._renderer_failure_since = now
+        if now - self._renderer_failure_since < self.RENDERER_FAILURE_GRACE_SECONDS:
+            LOG.warning("Renderer operation failed (%s); retrying", exc)
+            self._set_ui("Renderer busy — retrying…", self.status_detail)
+            return
+        LOG.warning("Renderer operation failed: %s", exc)
+        self._renderer_failure_since = None
+        self._abort_casts()
+        self._drop_renderer(str(exc))
+        self._set_ui("Renderer unavailable — retrying…")
 
     def _call(self, renderer: core.Renderer, action: str, args: dict, timeout: float = 3.0) -> str:
         return core.soap_call(
@@ -1481,11 +1582,22 @@ class Engine:
                 direct.probe_metadata(Path(source))
             )
         else:
-            self._mpris_audio_properties = {}
+            self._mpris_audio_properties = self._url_audio_properties(url)
         if old_server is not None:
             old_server.shutdown()
         LOG.info("Bit-perfect cast: %s (%s) -> %s",
                  metadata.get("title") or url, info.get("identity"), url)
+
+    def _url_audio_properties(self, url: str) -> Dict[str, object]:
+        cached = self._stream_properties_cache.get(url)
+        if cached is not None:
+            return dict(cached)
+        properties = direct.audio_properties(direct.probe_stream_metadata(url))
+        if properties:
+            if len(self._stream_properties_cache) >= 64:
+                self._stream_properties_cache.clear()
+            self._stream_properties_cache[url] = dict(properties)
+        return dict(properties)
 
     def _mpris_restore(self, renderer: core.Renderer, metadata: dict, position_us: int) -> None:
         url = self.mpris_url
@@ -1797,6 +1909,7 @@ class Engine:
             album = ""
             duration_ms = 0
             display = title
+            audio_props = self._url_audio_properties(url)
         return {
             "source": raw_path,
             "kind": kind,
@@ -2183,7 +2296,7 @@ class Engine:
         self._release_compat(None, stop=False)
 
     def _tick(self) -> None:
-        self.pulse.ensure_sinks()
+        sink_indices = self.pulse.ensure_sinks()
 
         # Apply UI-triggered rediscovery / discovery-setting changes.
         with self._lock:
@@ -2248,7 +2361,7 @@ class Engine:
         mpris_names.discard("")
 
         mode = self.settings.get("mode", "auto")
-        self.pulse.route_mpris_inputs(mpris_names, mode)
+        sink_inputs = self.pulse.route_mpris_inputs(mpris_names, mode, sink_indices)
 
         with self._lock:
             default_dirty = self._default_dirty
@@ -2313,12 +2426,10 @@ class Engine:
             try:
                 self._poll_manual(renderer)
             except Exception as exc:
-                LOG.warning("Manual cast error: %s", exc)
-                self._abort_casts()
-                self._drop_renderer(str(exc))
-                self._set_ui("Renderer unavailable — retrying…")
+                self._handle_renderer_error(exc)
                 self._publish()
                 return
+            self._renderer_failure_since = None
             if self.manual_active:
                 detail = self.manual_title
                 if self.manual_queue:
@@ -2357,7 +2468,7 @@ class Engine:
         compat_now = False
         if allow_compat:
             ignore = mpris_names if mode != "system" else set()
-            compat_inputs = self.pulse.compat_inputs(ignore)
+            compat_inputs = self.pulse.compat_inputs(ignore, sink_indices, sink_inputs)
             if compat_inputs:
                 self.compat_last_input = time.monotonic()
                 compat_now = True
@@ -2428,10 +2539,9 @@ class Engine:
                         pass
                 self._set_ui("Idle")
         except Exception as exc:
-            LOG.warning("Renderer operation failed: %s", exc)
-            self._abort_casts()
-            self._drop_renderer(str(exc))
-            self._set_ui("Renderer unavailable — retrying…")
+            self._handle_renderer_error(exc)
+        else:
+            self._renderer_failure_since = None
 
         self._publish()
 
@@ -2532,6 +2642,11 @@ def _load_tray_pixbuf(icon_id: str):
         return None
 
 
+def _is_wayland_display() -> bool:
+    display = Gdk.Display.get_default()
+    return display is not None and display.__gtype__.name == "GdkWaylandDisplay"
+
+
 def _icon_menu_item(label: str, icon_name: str) -> Gtk.ImageMenuItem:
     item = Gtk.ImageMenuItem(label=label)
     item.set_image(Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU))
@@ -2585,6 +2700,7 @@ class TrayApp:
         self._tooltip = ""
         self._tray_icon = "audio-speakers"
         self._pause_icon = "media-playback-pause"
+        self._wayland_backend = _is_wayland_display()
 
         self.indicator = AyatanaAppIndicator3.Indicator.new(
             APP_ID,
@@ -2911,7 +3027,7 @@ class TrayApp:
         # separate primary (left) and secondary (right) menus.
         self.xapp_icon = None
         self._use_xapp = False
-        if XApp is not None:
+        if XApp is not None and not self._wayland_backend:
             try:
                 self.xapp_icon = XApp.StatusIcon.new_with_name(APP_ID)
                 self.xapp_icon.set_icon_name(_tray_icon_name("audio-speakers"))
@@ -2939,7 +3055,15 @@ class TrayApp:
         self.status_icon = None
         self._tray_poll_attempts = 0
         self._status_backend_logged = False
-        if not self._use_xapp:
+        if self._wayland_backend:
+            # GTK3's XApp popup path can wedge in gtk_menu_popup_at_rect on
+            # Wayland, busy-spinning the UI thread and growing memory without
+            # bound. Export the menu through AppIndicator instead so the
+            # desktop renders it outside this process.
+            self.indicator.set_menu(self.menu)
+            self.indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.ACTIVE)
+            LOG.info("Using AppIndicator tray backend (Wayland-safe menu)")
+        elif not self._use_xapp:
             # Prefer Gtk.StatusIcon when the desktop supports a legacy tray so
             # left click can open the compact controls while right click opens
             # the full menu. Otherwise fall back to AppIndicator.

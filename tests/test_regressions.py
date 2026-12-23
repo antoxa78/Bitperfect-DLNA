@@ -103,6 +103,43 @@ class EngineTests(unittest.TestCase):
                 release(device, stop=True)
                 self.assertEqual(self.engine._call.call_count, 1)
 
+    def test_transient_renderer_timeout_retries_before_disconnect(self):
+        device = renderer()
+        self.engine.renderer = device
+        notify = Mock()
+        self.engine.on_notify = notify
+        abort = Mock()
+        self.engine._abort_casts = abort
+        with patch.object(app.time, "monotonic", return_value=100.0):
+            self.engine._handle_renderer_error(TimeoutError("timed out"))
+        self.assertIs(self.engine.renderer, device)
+        self.assertEqual(self.engine._renderer_failure_since, 100.0)
+        abort.assert_not_called()
+        notify.assert_not_called()
+        self.assertIn("retrying", self.engine.status_text)
+        with patch.object(app.time, "monotonic", return_value=105.0):
+            self.engine._handle_renderer_error(TimeoutError("timed out"))
+        self.assertIs(self.engine.renderer, device)
+        notify.assert_not_called()
+        with patch.object(app.time, "monotonic", return_value=111.0):
+            self.engine._handle_renderer_error(TimeoutError("timed out"))
+        self.assertIsNone(self.engine.renderer)
+        abort.assert_called_once()
+        notify.assert_called_once_with("Renderer disconnected", device.friendly_name)
+        self.assertIsNone(self.engine._renderer_failure_since)
+        self.assertEqual(self.engine.status_text, "Renderer unavailable — retrying…")
+
+    def test_successful_tick_clears_transient_renderer_failure(self):
+        self.engine.renderer = renderer()
+        self.engine.manual_active = True
+        self.engine.manual_title = "Current track"
+        self.engine._poll_manual = Mock()
+        self.engine._publish = Mock()
+        self.engine._renderer_failure_since = 100.0
+        self.engine._tick()
+        self.assertIsNone(self.engine._renderer_failure_since)
+        self.assertEqual(self.engine.status_text, "Direct playback")
+
     def test_codec_change_does_not_stop_manual_playback(self):
         self.engine.renderer = renderer()
         self.engine.manual_active = True
@@ -211,6 +248,48 @@ class EngineTests(unittest.TestCase):
         self.engine._release_mpris(None, stop=False)
         self.engine._publish()
         self.assertEqual(self.states[-1].audio_properties, "")
+
+    def test_mpris_stream_publishes_probed_audio_properties(self):
+        url = "https://radio.test/stream"
+        info = {
+            "kind": "url", "source": url,
+            "key": f"url:{url}", "bus": "org.mpris.MediaPlayer2.rustradio",
+            "identity": "Rust Radio",
+            "metadata": {
+                "title": "Station", "artist": "Artist",
+                "album": "Album", "length_us": 0,
+            },
+        }
+        metadata = {
+            "codec": "MP3", "sample_rate": 44100, "bitrate_kbps": 320,
+        }
+        self.engine._ensure_volume = Mock()
+        self.engine._call = Mock()
+        with patch.object(direct, "probe_stream_metadata", return_value=metadata) as probe:
+            self.engine._mpris_start(renderer(), info, 0)
+            self.engine._publish()
+            self.assertEqual(
+                self.states[-1].audio_properties,
+                "MP3 · 44.1 kHz · 320 kbps",
+            )
+            self.engine._release_mpris(None, stop=False)
+            self.engine._publish()
+            self.assertEqual(self.states[-1].audio_properties, "")
+            # Re-casting the same station uses the cached probe result.
+            self.engine._mpris_start(renderer(), info, 0)
+            self.engine._publish()
+            self.assertEqual(
+                self.states[-1].audio_properties,
+                "MP3 · 44.1 kHz · 320 kbps",
+            )
+        probe.assert_called_once_with(url)
+
+    def test_empty_stream_probe_result_is_not_cached(self):
+        url = "https://radio.test/stream"
+        with patch.object(direct, "probe_stream_metadata", return_value={}) as probe:
+            self.assertEqual(self.engine._url_audio_properties(url), {})
+            self.assertEqual(self.engine._url_audio_properties(url), {})
+        self.assertEqual(probe.call_count, 2)
 
     # ── Manual gapless (SetNextAVTransportURI) ───────────────────────────
 
@@ -436,6 +515,86 @@ class DescriptionTests(unittest.TestCase):
                     device = core.fetch_renderer("http://renderer.test/descriptions/device.xml")
                 self.assertEqual(device.avtransport_control, expected)
 
+class PulseOutputsTests(unittest.TestCase):
+    def test_pulse_snapshot_reused_within_tick(self):
+        outputs = app.PulseOutputs()
+        sink_inputs = (
+            "Sink Input #10\n"
+            "\tSink: 7\n"
+            "\tapplication.name = \"firefox\"\n"
+            "Sink Input #11\n"
+            "\tSink: 0\n"
+            "\tapplication.name = \"rustradio\"\n"
+        )
+
+        def fake_pactl(*args):
+            if args == ("list", "short", "sinks"):
+                return subprocess.CompletedProcess(
+                    ["pactl"], 0,
+                    "0\talsa_out\n7\tbitperfect_dlna\n8\tbitperfect_dlna_silent\n",
+                    "",
+                )
+            if args == ("list", "sink-inputs"):
+                return subprocess.CompletedProcess(["pactl"], 0, sink_inputs, "")
+            if args[:1] == ("move-sink-input",):
+                return subprocess.CompletedProcess(["pactl"], 0, "", "")
+            return subprocess.CompletedProcess(["pactl"], 1, "", "unexpected")
+
+        with patch.object(outputs, "pactl", side_effect=fake_pactl) as pactl:
+            indices = outputs.ensure_sinks()
+            snapshot = outputs.route_mpris_inputs({"rustradio"}, "auto", indices)
+            compat = outputs.compat_inputs({"rustradio"}, indices, snapshot)
+        self.assertEqual(indices, {
+            "alsa_out": 0, "bitperfect_dlna": 7, "bitperfect_dlna_silent": 8,
+        })
+        self.assertEqual([inp["id"] for inp in compat], [10])
+        self.assertEqual([inp["sink_index"] for inp in snapshot], [7, 8])
+        commands = [call.args for call in pactl.call_args_list]
+        self.assertEqual(commands.count(("list", "short", "sinks")), 1)
+        self.assertEqual(commands.count(("list", "sink-inputs")), 1)
+        self.assertIn(("move-sink-input", "11", "bitperfect_dlna_silent"), commands)
+        self.assertEqual(len(commands), 3)
+
+    def test_mpris_poll_uses_get_all_for_player_properties(self):
+        monitor = app.MprisMonitor.__new__(app.MprisMonitor)
+        monitor.identity_cache = {}
+        calls = []
+
+        class Result:
+            def __init__(self, value):
+                self.value = value
+
+            def unpack(self):
+                return (self.value,)
+
+        class Bus:
+            def call_sync(self, bus_name, _path, _iface, method, params,
+                          _reply_type, _flags, _timeout, _cancellable):
+                unpacked = params.unpack() if params is not None else None
+                calls.append((bus_name, method, unpacked))
+                if method == "ListNames":
+                    return Result(["org.freedesktop.DBus", "org.mpris.MediaPlayer2.test"])
+                if method == "Get" and unpacked[1] == "Identity":
+                    return Result("Test Player")
+                if method == "GetAll":
+                    return Result({
+                        "PlaybackStatus": "Playing",
+                        "Metadata": {"xesam:title": "Track"},
+                        "Position": 123,
+                    })
+                raise AssertionError((method, unpacked))
+
+        monitor.bus = Bus()
+        players = monitor.poll()
+        self.assertEqual(len(players), 1)
+        self.assertEqual(players[0]["status"], "Playing")
+        self.assertEqual(players[0]["position_us"], 123)
+        self.assertEqual(players[0]["meta"], {"xesam:title": "Track"})
+        methods = [call[1] for call in calls]
+        self.assertEqual(methods.count("GetAll"), 1)
+        self.assertEqual(methods.count("Get"), 1)
+
+
 class MetadataTests(unittest.TestCase):
     def test_ffprobe_tags_duration_and_audio_properties_are_used(self):
         result = subprocess.CompletedProcess([], 0, json.dumps({
@@ -456,6 +615,26 @@ class MetadataTests(unittest.TestCase):
                 "codec": "FLAC", "sample_rate": 44100,
                 "bit_depth": 16, "bitrate_kbps": 956,
             })
+
+    def test_ffprobe_stream_properties_are_read_from_headers(self):
+        result = subprocess.CompletedProcess([], 0, json.dumps({
+            "format": {"bit_rate": "320000", "tags": {}},
+            "streams": [{
+                "codec_name": "mp3", "sample_fmt": "fltp",
+                "sample_rate": "44100", "bits_per_sample": 0,
+            }],
+        }))
+        url = "https://radio.test/stream"
+        with patch.object(direct.shutil, "which", return_value="/usr/bin/ffprobe"), \
+                patch.object(direct.subprocess, "run", return_value=result) as run:
+            meta = direct.probe_stream_metadata(url)
+        self.assertEqual(direct.audio_properties(meta), {
+            "codec": "MP3", "sample_rate": 44100, "bitrate_kbps": 320,
+        })
+        command = run.call_args.args[0]
+        self.assertEqual(command[-1], url)
+        self.assertIn("-analyzeduration", command)
+        self.assertEqual(run.call_args.kwargs["timeout"], 6.0)
 
     def test_audio_properties_formatting(self):
         self.assertEqual(
@@ -813,6 +992,22 @@ class TrayUiTests(unittest.TestCase):
                         (2, 0) if prefix == "compact" else (0, 2),
                     )
 
+    def test_wayland_uses_appindicator_instead_of_gtk_popups(self):
+        with patch.object(app, "XApp", None), \
+                patch.object(app, "_is_wayland_display", return_value=True), \
+                patch.object(app.Gtk, "StatusIcon") as status_icon:
+            tray = app.TrayApp()
+            self.addCleanup(tray.menu.destroy)
+            self.addCleanup(tray.control_menu.destroy)
+            self.assertTrue(tray._wayland_backend)
+            self.assertIsNone(tray.xapp_icon)
+            self.assertIsNone(tray.status_icon)
+            status_icon.assert_not_called()
+            tray.indicator.set_menu.assert_called_once_with(tray.menu)
+            tray.indicator.set_status.assert_called_with(
+                app.AyatanaAppIndicator3.IndicatorStatus.ACTIVE
+            )
+
     def test_about_dialog_includes_description_and_project_info(self):
         dialog = Mock()
         with patch.object(app.Gtk, "AboutDialog", return_value=dialog):
@@ -894,10 +1089,9 @@ class XAppIntegrationTests(unittest.TestCase):
                 "Set BITPERFECT_XAPP_INTEGRATION=1 with a desktop session "
                 "to run the native XApp popup probe"
             )
+        if app._is_wayland_display():
+            self.skipTest("Wayland uses the AppIndicator menu backend, not GTK/XApp popups")
         environment = dict(os.environ)
-        if environment.get("WAYLAND_DISPLAY"):
-            # Unit geometry tests use XWayland, but this bug affected native Wayland.
-            environment["GDK_BACKEND"] = "wayland"
         try:
             result = subprocess.run(
                 [sys.executable, str(Path(__file__).with_name("xapp_menu_probe.py"))],

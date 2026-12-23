@@ -34,7 +34,7 @@ install -d -m 0755 \
     "$DOC_DIR"
 
 for file in bitperfect_dlna.py dlna_cast_file.py dlna_cast_state.py \
-            dlna_pulse_cast.py fooyin_dlna_bridge.py; do
+            dlna_pulse_cast.py; do
     install -m 0644 "$file" "$APP_DIR/$file"
 done
 install -m 0644 icons/*.svg "$APP_DIR/icons/"
@@ -59,7 +59,6 @@ EOF
 make_wrapper "$PACKAGE" "bitperfect_dlna.py"
 make_wrapper "$PACKAGE-cast-file" "dlna_cast_file.py"
 make_wrapper "$PACKAGE-pulse-cast" "dlna_pulse_cast.py"
-make_wrapper "$PACKAGE-fooyin-bridge" "fooyin_dlna_bridge.py"
 
 cat > "$DEBIAN_DIR/postinst" <<'EOF'
 #!/bin/sh

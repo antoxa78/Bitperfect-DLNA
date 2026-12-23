@@ -114,27 +114,32 @@ def audio_properties(meta: dict) -> dict:
     return result
 
 
-def probe_metadata(path: Path) -> dict:
+def _probe_ffprobe(target: str, *, timeout: float, stream: bool = False,
+                   title: str = "") -> dict:
     """Best-effort tags, duration, and audio format with ffprobe."""
     meta = {
-        "title": path.stem, "artist": "", "album": "", "duration_ms": 0,
+        "title": title, "artist": "", "album": "", "duration_ms": 0,
         "codec": "", "sample_rate": 0, "bit_depth": 0, "bitrate_kbps": 0,
     }
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         return meta
+    command = [
+        ffprobe, "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries",
+        "format=duration,bit_rate:format_tags=title,artist,album_artist,album:"
+        "stream=codec_name,sample_rate,bits_per_raw_sample,bits_per_sample,"
+        "sample_fmt,bit_rate",
+        "-of", "json",
+    ]
+    if stream:
+        command.extend(["-analyzeduration", "2000000", "-probesize", "65536"])
+    command.append(target)
     try:
         proc = subprocess.run(
-            [
-                ffprobe, "-v", "error",
-                "-select_streams", "a:0",
-                "-show_entries",
-                "format=duration,bit_rate:format_tags=title,artist,album_artist,album:"
-                "stream=codec_name,sample_rate,bits_per_raw_sample,bits_per_sample,"
-                "sample_fmt,bit_rate",
-                "-of", "json", str(path),
-            ],
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+            command,
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
         )
         payload = json.loads(proc.stdout or "{}")
         info = payload.get("format") or {}
@@ -151,25 +156,25 @@ def probe_metadata(path: Path) -> dict:
         if duration:
             meta["duration_ms"] = max(0, int(float(duration) * 1000))
         streams = payload.get("streams") or []
-        stream = streams[0] if streams else {}
-        codec_name = str(stream.get("codec_name") or "").strip().lower()
+        stream_info = streams[0] if streams else {}
+        codec_name = str(stream_info.get("codec_name") or "").strip().lower()
         if codec_name:
             meta["codec"] = _codec_label(codec_name)
-            meta["sample_rate"] = _positive_int(stream.get("sample_rate"))
+            meta["sample_rate"] = _positive_int(stream_info.get("sample_rate"))
             bit_depth = (
-                _positive_int(stream.get("bits_per_raw_sample"))
-                or _positive_int(stream.get("bits_per_sample"))
+                _positive_int(stream_info.get("bits_per_raw_sample"))
+                or _positive_int(stream_info.get("bits_per_sample"))
             )
             if not bit_depth:
                 match = re.match(r"^pcm_[a-z]?(\d+)", codec_name)
                 if match:
                     bit_depth = _positive_int(match.group(1))
             if not bit_depth and codec_name in ("flac", "alac", "ape", "wavpack"):
-                sample_fmt = str(stream.get("sample_fmt") or "").rstrip("p")
+                sample_fmt = str(stream_info.get("sample_fmt") or "").rstrip("p")
                 bit_depth = _SAMPLE_FMT_BITS.get(sample_fmt, 0)
             meta["bit_depth"] = bit_depth
             bit_rate = (
-                _positive_int(stream.get("bit_rate"))
+                _positive_int(stream_info.get("bit_rate"))
                 or _positive_int(info.get("bit_rate"))
             )
             if bit_rate:
@@ -177,6 +182,16 @@ def probe_metadata(path: Path) -> dict:
     except Exception:
         pass
     return meta
+
+
+def probe_metadata(path: Path) -> dict:
+    """Best-effort tags, duration, and audio format for a local file."""
+    return _probe_ffprobe(str(path), timeout=10, title=path.stem)
+
+
+def probe_stream_metadata(url: str, timeout: float = 6.0) -> dict:
+    """Best-effort audio format for an HTTP(S) stream using its headers."""
+    return _probe_ffprobe(url, timeout=timeout, stream=True)
 
 
 def format_upnp_duration(ms: int) -> str:
@@ -434,7 +449,7 @@ def main() -> int:
     finished = False
     override_written = False
     try:
-        # Tell an active fooyin MPRIS bridge to yield, then give it one poll
+        # Tell an active tray/Mpris cast to yield, then give it one poll
         # interval to drop its own stream before we replace the renderer URI.
         cast_state.write_override(stream_url, "url" if path is None else "file")
         override_written = True

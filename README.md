@@ -46,7 +46,6 @@ Transcoding, mixing or digital volume changes break bit-perfect playback.
 | `dlna_cast_file.py` | Cast one local file or stream URL directly to a renderer (original bytes, Range server) |
 | `dlna_cast_state.py` | Small shared state file used to coordinate manual casts with bridges |
 | `dlna_pulse_cast.py` | Shared DLNA discovery/SOAP helpers and PulseAudio/PipeWire live streaming |
-| `fooyin_dlna_bridge.py` | Standalone fooyin MPRIS → DLNA direct-cast bridge (legacy; the tray app supersedes it) |
 
 ## Casting a local file directly (no PulseAudio, original bytes)
 
@@ -64,6 +63,11 @@ the renderer's volume to 100 / unmuted, and exits when playback ends or on
 Ctrl+C. FLAC, WAV, MP3, AAC, OGG/Opus, APE, WavPack and DSF/DFF are served
 with their original extension and MIME type. It also accepts `http(s)` stream
 URLs and `file:` URIs.
+
+Fooyin's Run Services plugin can also launch
+`python3 /path/to/Bitperfect-DLNA/dlna_cast_file.py "%filepath%"` for a single
+selected track; the script accepts local files, file URIs and http(s) stream
+URLs (including fooyin's `file:https://…` radio entries).
 
 A GUI alternative is a UPnP media server (`rygel`, sharing `~/Music`) plus a
 DLNA control point (`gupnp-av-cp`, BubbleUPnP, etc.) selecting the player as
@@ -97,17 +101,18 @@ unifies the player bridges, direct file casting and system-audio fallback:
   audio files, naturally sorted), and **Auto-stop manual cast**. Folder scans
   run in the background with a **Scanning folder…** indicator. The file chooser
   includes supported extensions in both uppercase and lowercase.
-* **Left-click controls**: on XApp/Cinnamon and legacy system tray desktops,
-  left click opens a compact popup with only the current audio info and
-  Pause/Resume, Previous track, Next track, Stop cast; right click opens the
-  full menu. On AppIndicator-only desktops the full menu opens on left click
-  with the same info/controls at the top.
+* **Left-click controls**: on XApp and legacy system tray desktops, left click
+  opens a compact popup with only the current audio info and Pause/Resume,
+  Previous track, Next track, Stop cast; right click opens the full menu. On
+  Wayland and AppIndicator-only desktops the full menu opens on left click
+  with the same info/controls at the top. Wayland uses AppIndicator menus
+  instead of GTK/XApp popups for reliable menu interaction.
   Track information appears above the playback status; long titles are
   ellipsized to keep the popup steady, with full text in tooltips. A playback
   properties row shows codec, sample rate, bit depth, and bitrate when
-  available (for local files via `ffprobe`, and for the compatibility stream).
-  The tray tooltip also shows playback status, track information, audio
-  properties, and the current device.
+  available (for local files and internet-radio streams via `ffprobe`, and
+  for the compatibility stream). The tray tooltip also shows playback status,
+  track information, audio properties, and the current device.
 * **Renderer** submenu: lists every discovered DLNA renderer plus remembered
   devices so another one can be selected; the choice is remembered in
   settings and displayed in the parent menu row. Device tooltips include
@@ -130,9 +135,9 @@ falls back to matching the current station name against Rust Radio's saved
 stations in `~/.config/RustRadioGTK/saved_data.json`.
 
 Settings live in `~/.config/bitperfect-dlna/settings.json`; logs in
-`~/.local/state/bitperfect-dlna/app.log`. The tray app replaces the older
-`fooyin-dlna-bridge.service` and `pa-dlna.service` paths; do not run those
-services at the same time as the tray app. It creates two PulseAudio sinks:
+`~/.local/state/bitperfect-dlna/app.log`. If you previously installed the
+older `fooyin-dlna-bridge.service` or `pa-dlna.service`, do not run those
+services alongside the tray app. It creates two PulseAudio sinks:
 `bitperfect_dlna` (description `Bitperfect_DLNA_Compat`, the compatibility
 output) and `bitperfect_dlna_silent` (internal sink for MPRIS players; ignore
 it in sound settings). MPRIS players are routed to the silent sink
@@ -153,44 +158,6 @@ Icon=audio-speakers
 Terminal=false
 Categories=AudioVideo;Audio;Player;
 ```
-
-## Fooyin bridge (automatic bit-perfect casting)
-
-`fooyin_dlna_bridge.py` follows fooyin through MPRIS
-(`org.mpris.MediaPlayer2.fooyin`): fooyin keeps its library/queue/controls but
-its own audio output is swallowed by a silent PulseAudio sink, while each
-played local file is served byte-for-byte to the renderer (internet-radio
-entries are passed through as their original stream URL). Play/pause/resume,
-track changes, metadata updates and seeks are forwarded; the renderer volume
-is kept at 100/unmuted.
-
-```bash
-python3 fooyin_dlna_bridge.py
-```
-
-For autostart, a user service can run:
-
-```ini
-[Unit]
-Description=Fooyin MPRIS to bit-perfect DLNA direct-cast bridge
-After=pipewire-pulse.service
-
-[Service]
-Type=simple
-Environment=PULSE_SERVER=unix:%t/pulse/native
-Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
-ExecStart=/usr/bin/python3 /path/to/Bitperfect-DLNA/fooyin_dlna_bridge.py
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=default.target
-```
-
-Fooyin's Run Services plugin can also launch
-`python3 /path/to/Bitperfect-DLNA/dlna_cast_file.py "%filepath%"` for a single
-selected track; the script accepts local files, file URIs and http(s) stream
-URLs (including fooyin's `file:https://…` radio entries).
 
 ## Casting laptop/app audio from PulseAudio
 
@@ -224,23 +191,22 @@ make deb
 # or: ./packaging/build-deb.sh
 ```
 
-The package is written to `dist/bitperfect-dlna_1.0.1_all.deb` and declares
+The package is written to `dist/bitperfect-dlna_1.0.2_all.deb` and declares
 the runtime dependencies listed under Requirements, including `gir1.2-xapp-1.0`,
 `pulseaudio-utils`, `ffmpeg`, and `libnotify-bin`. Install it with:
 
 ```bash
-sudo apt install ./dist/bitperfect-dlna_1.0.1_all.deb
+sudo apt install ./dist/bitperfect-dlna_1.0.2_all.deb
 ```
 
 GitHub Actions runs the regression tests, validates packaging files, builds
-the `.deb`, and uploads it as the `bitperfect-dlna_1.0.1_all` workflow artifact.
+the `.deb`, and uploads it as the `bitperfect-dlna_1.0.2_all` workflow artifact.
 
 Installed commands:
 
 * `bitperfect-dlna` — GTK tray application
 * `bitperfect-dlna-cast-file` — direct file/stream casting
 * `bitperfect-dlna-pulse-cast` — PulseAudio/PipeWire system-audio casting
-* `bitperfect-dlna-fooyin-bridge` — legacy fooyin MPRIS bridge
 
 ## Regression checks
 

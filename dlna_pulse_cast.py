@@ -302,7 +302,7 @@ def resolve_renderer(location: Optional[str], name_filter: str) -> Renderer:
         return renderer
 
     # Reuse the last renderer first: repeat casts skip the SSDP/fetch latency
-    # (fooyin Run Services, the bridge and pa-dlna all start quickly).
+    # (fooyin Run Services, direct casts and pa-dlna all start quickly).
     cached = _load_cached_location()
     if cached:
         try:
