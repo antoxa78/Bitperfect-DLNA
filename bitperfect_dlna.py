@@ -99,7 +99,7 @@ def guess_url_mime(url: str) -> str:
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -1858,7 +1858,10 @@ class Engine:
                 self.manual_server.shutdown()
             except Exception:
                 pass
-        self._drop_manual_next()
+        if renderer is not None:
+            self._clear_manual_next(renderer)
+        else:
+            self._drop_manual_next()
         if self.manual_active:
             LOG.info("Released manual cast %s", self.manual_title)
         self.manual_active = False

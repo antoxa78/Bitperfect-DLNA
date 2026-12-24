@@ -377,6 +377,16 @@ class EngineTests(unittest.TestCase):
             servers["one.flac"].shutdown.assert_called_once()
             servers["two.flac"].shutdown.assert_not_called()
 
+    def test_release_clears_renderer_queued_next(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._gapless_setup(tmp)
+            self.engine._release_manual(renderer(), stop=False)
+            last = self.engine._call.call_args_list[-1]
+            self.assertEqual(last.args[1], "SetNextAVTransportURI")
+            self.assertEqual(last.args[2]["NextURI"], "")
+            self.assertEqual(last.args[2]["NextURIMetaData"], "")
+            self.assertIsNone(self.engine.manual_next)
+
     def test_gapless_last_track_queues_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._gapless_setup(tmp, names=("only.flac",))
