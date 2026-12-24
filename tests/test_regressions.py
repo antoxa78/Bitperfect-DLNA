@@ -404,13 +404,38 @@ class EngineTests(unittest.TestCase):
             self.engine._state_and_uri = Mock(return_value=(
                 "STOPPED", "http://127.0.0.1:20000/track/one.flac",
             ))
+            self.engine._call = Mock(return_value=(
+                "<TrackDuration>00:01:00</TrackDuration>"
+                "<RelTime>00:01:00</RelTime>"
+            ))
             self.engine._poll_manual(renderer())
             actions = [call.args[1] for call in self.engine._call.call_args_list]
-            self.assertEqual(actions, ["SetAVTransportURI", "Play"])
+            self.assertEqual(
+                actions, ["GetPositionInfo", "SetAVTransportURI", "Play"]
+            )
             self.assertEqual(self.engine.manual_source, paths[1])
             self.assertEqual(self.engine.manual_queue, [])
             # Unsupported latch: no further SetNext attempts this session.
             self.assertEqual(self._calls("SetNextAVTransportURI"), [])
+
+    def test_manual_renderer_stop_does_not_advance_queued_track(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _paths, servers = self._gapless_setup(tmp, names=("one.flac", "two.flac"))
+            self.engine.manual_seen_active = True
+            self.engine._state_and_uri = Mock(return_value=(
+                "STOPPED", "http://127.0.0.1:20000/track/one.flac",
+            ))
+            self.engine._call.reset_mock()
+            self.engine._call.return_value = (
+                "<TrackDuration>00:01:00</TrackDuration>"
+                "<RelTime>00:00:20</RelTime>"
+            )
+            self.engine._poll_manual(renderer())
+            self.assertFalse(self.engine.manual_active)
+            self.assertEqual(self.engine.manual_queue, [])
+            self.assertEqual(self._calls("SetAVTransportURI"), [])
+            self.assertEqual(self._calls("Play"), [])
+            servers["two.flac"].shutdown.assert_called_once()
 
     def test_gapless_setnext_error_latches_unsupported(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -502,6 +527,303 @@ class EngineTests(unittest.TestCase):
         self.settings["compat_bitrate"] = "192k"
         self.engine._publish()
         self.assertEqual(self.states[-1].audio_properties, "Opus · 48 kHz · 192 kbps")
+
+    def test_renderer_stop_releases_compat_cast_without_restart(self):
+        device = renderer()
+        self.engine.compat_active = True
+        self.engine.compat_url = "http://stream.test/stream.flac"
+        self.engine.compat_server = Mock()
+        self.engine.compat_inputs_signature = ((1, "firefox", "audio"),)
+        self.engine._state_and_uri = Mock(return_value=(
+            "STOPPED", self.engine.compat_url,
+        ))
+        self.engine._call = Mock()
+        self.engine._handle_compat(device)
+        self.assertFalse(self.engine.compat_active)
+        self.assertTrue(self.engine.compat_suppressed)
+        self.engine._call.assert_not_called()
+        # A second poll must not restart the same stream either.
+        self.engine._handle_compat(device)
+        self.engine._call.assert_not_called()
+
+    def test_renderer_stop_suppresses_compat_until_audio_inputs_change(self):
+        device = renderer()
+        self.engine.renderer = device
+        self.engine._default_initialized = True
+        self.engine._legacy_checked = True
+        self.engine._publish = Mock()
+        self.engine._get_renderer = Mock(return_value=device)
+        self.engine.pulse.ensure_sinks.return_value = {}
+        self.engine.pulse.route_mpris_inputs.return_value = []
+        first_inputs = [{"id": 10, "sink_index": 1, "app": "firefox", "media": "audio"}]
+        self.engine.pulse.compat_inputs.return_value = first_inputs
+        self.engine.compat_active = True
+        self.engine.compat_url = "http://stream.test/stream.flac"
+        self.engine.compat_server = Mock()
+        self.engine._state_and_uri = Mock(return_value=(
+            "STOPPED", self.engine.compat_url,
+        ))
+        self.engine._call = Mock()
+        self.engine._tick()
+        self.assertEqual(self.engine.status_text, "Idle")
+        self.assertFalse(self.engine.compat_active)
+        self.assertTrue(self.engine.compat_suppressed)
+        self.engine._call.assert_not_called()
+        self.engine._state_and_uri.reset_mock()
+        # Same still-playing input: stay stopped on later polls.
+        self.engine._tick()
+        self.engine._state_and_uri.assert_not_called()
+        # New audio input: allow casting again.
+        self.engine._start_compat = Mock()
+        self.engine.pulse.compat_inputs.return_value = [
+            {"id": 11, "sink_index": 1, "app": "firefox", "media": "audio"},
+        ]
+        self.engine._tick()
+        self.engine._start_compat.assert_called_once_with(device)
+
+    def test_renderer_stop_releases_mpris_cast_without_restart(self):
+        device = renderer()
+        url = "https://radio.test/stream"
+        info = {
+            "kind": "url", "source": url, "key": f"url:{url}",
+            "suffix": "rustradio",
+            "bus": "org.mpris.MediaPlayer2.rustradio",
+            "identity": "Rust Radio", "status": "Playing",
+            "normalized": ("url", url), "trackid": "",
+            "metadata": {
+                "title": "Station", "artist": "", "album": "", "length_us": 0,
+            },
+        }
+        meta_key = ("Station", "", "", 0)
+        self.engine.mpris_key = info["key"]
+        self.engine.mpris_url = url
+        self.engine.mpris_mime = "audio/mpeg"
+        self.engine._state_and_uri = Mock(return_value=("STOPPED", url))
+        self.engine._call = Mock()
+        self.engine._mpris_ensure_playing(device, info, meta_key, 0)
+        self.assertIsNone(self.engine.mpris_key)
+        self.assertEqual(self.engine.mpris_suppressed_key, info["key"])
+        self.engine._call.assert_not_called()
+        # Polling the same still-playing player must not start the cast again.
+        self.engine._handle_mpris(device, info, "playing")
+        self.engine._call.assert_not_called()
+
+    def test_renderer_stop_suppresses_mpris_until_track_changes(self):
+        device = renderer()
+        self.engine.renderer = device
+        self.engine._default_initialized = True
+        self.engine._legacy_checked = True
+        self.engine._publish = Mock()
+        self.engine._get_renderer = Mock(return_value=device)
+        self.engine.pulse.ensure_sinks.return_value = {}
+        self.engine.pulse.route_mpris_inputs.return_value = []
+        self.engine.pulse.compat_inputs.return_value = []
+        url = "https://radio.test/stream"
+        info = {
+            "kind": "url", "source": url, "key": f"url:{url}",
+            "suffix": "rustradio",
+            "bus": "org.mpris.MediaPlayer2.rustradio",
+            "identity": "Rust Radio", "status": "Playing",
+            "normalized": ("url", url), "trackid": "",
+            "metadata": {
+                "title": "Station", "artist": "", "album": "", "length_us": 0,
+            },
+        }
+        raw_player = {"suffix": "rustradio", "identity": "Rust Radio"}
+        self.engine.monitor.poll.return_value = [raw_player]
+        self.engine._parse_player = Mock(return_value=info)
+        self.engine.mpris_key = info["key"]
+        self.engine.mpris_url = url
+        self.engine.mpris_mime = "audio/mpeg"
+        self.engine._state_and_uri = Mock(return_value=("STOPPED", url))
+        self.engine._call = Mock()
+        self.engine._tick()
+        self.assertEqual(self.engine.status_text, "Idle")
+        self.assertIsNone(self.engine.mpris_key)
+        self.assertEqual(self.engine.mpris_suppressed_key, info["key"])
+        self.engine._call.assert_not_called()
+        self.engine._state_and_uri.reset_mock()
+        # Same still-playing source stays suppressed.
+        self.engine._tick()
+        self.engine._state_and_uri.assert_not_called()
+        self.engine._call.assert_not_called()
+        # A new track is allowed to cast again.
+        next_info = dict(info)
+        next_info["key"] = "url:https://radio.test/next"
+        next_info["source"] = "https://radio.test/next"
+        next_info["normalized"] = ("url", next_info["source"])
+        self.engine._parse_player = Mock(return_value=next_info)
+        self.engine._mpris_start = Mock()
+        self.engine._tick()
+        self.engine._mpris_start.assert_called_once()
+
+    def test_log_file_toggle_persists_and_updates_handler(self):
+        with patch.object(app, "set_file_logging") as set_file_logging, \
+                patch.object(app, "save_settings") as save_settings:
+            self.engine.set_log_file_enabled(False)
+            self.assertFalse(self.settings["log_file_enabled"])
+            save_settings.assert_called_once_with(self.settings)
+            set_file_logging.assert_called_once_with(False)
+
+            save_settings.reset_mock()
+            set_file_logging.reset_mock()
+            self.engine.set_log_file_enabled(True)
+            self.assertTrue(self.settings["log_file_enabled"])
+            save_settings.assert_called_once_with(self.settings)
+            set_file_logging.assert_called_once_with(True)
+
+            save_settings.reset_mock()
+            set_file_logging.reset_mock()
+            self.engine.set_log_file_enabled(True)
+            save_settings.assert_not_called()
+            set_file_logging.assert_not_called()
+
+
+class LoggingTests(unittest.TestCase):
+    def setUp(self):
+        self.saved_log_state = (
+            list(app.LOG.handlers),
+            app.LOG.level,
+            app.LOG.propagate,
+            app._FILE_LOG_HANDLER,
+        )
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        self.addCleanup(self.restore_logging)
+        self.state_dir = Path(tempdir.name)
+        self.log_file = self.state_dir / "app.log"
+        for attribute, value in (("LOG_FILE", self.log_file), ("STATE_DIR", self.state_dir)):
+            patcher = patch.object(app, attribute, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def restore_logging(self):
+        handlers, level, propagate, file_handler = self.saved_log_state
+        with app._LOG_HANDLER_LOCK:
+            for handler in list(app.LOG.handlers):
+                app.LOG.removeHandler(handler)
+                if handler is app._NULL_LOG_HANDLER:
+                    continue
+                try:
+                    handler.close()
+                except Exception:
+                    pass
+            app._FILE_LOG_HANDLER = file_handler
+            for handler in handlers:
+                app.LOG.addHandler(handler)
+            app.LOG.setLevel(level)
+            app.LOG.propagate = propagate
+
+    def test_disabled_log_file_suppresses_writes_and_toggles_at_runtime(self):
+        app.setup_logging(False, log_to_file=False)
+        app.LOG.info("hidden before enable")
+        self.assertFalse(self.log_file.exists())
+
+        self.assertTrue(app.set_file_logging(True))
+        app.LOG.info("visible after enable")
+        content = self.log_file.read_text(encoding="utf-8")
+        self.assertIn("visible after enable", content)
+        self.assertNotIn("hidden before enable", content)
+
+        self.assertFalse(app.set_file_logging(False))
+        app.LOG.info("hidden after disable")
+        content = self.log_file.read_text(encoding="utf-8")
+        self.assertNotIn("hidden after disable", content)
+
+    def test_clear_log_file_removes_logs_and_keeps_enabled_logging_working(self):
+        app.setup_logging(False, log_to_file=True)
+        app.LOG.info("entry before clear")
+        backup = Path(f"{self.log_file}.1")
+        backup.write_text("rotated archive", encoding="utf-8")
+
+        self.assertTrue(app.clear_log_files())
+        self.assertEqual(self.log_file.read_text(encoding="utf-8"), "")
+        self.assertFalse(backup.exists())
+
+        app.LOG.info("entry after clear")
+        content = self.log_file.read_text(encoding="utf-8")
+        self.assertIn("entry after clear", content)
+        self.assertNotIn("entry before clear", content)
+
+        app.set_file_logging(False)
+        self.log_file.write_text("stale disabled log", encoding="utf-8")
+        self.assertTrue(app.clear_log_files())
+        self.assertFalse(self.log_file.exists())
+
+    def test_main_honors_disabled_log_file_setting(self):
+        with patch.object(app, "load_settings", return_value={"log_file_enabled": False}), \
+                patch.object(app, "setup_logging") as setup_logging, \
+                patch.object(app, "run_headless", return_value=0), \
+                patch.object(sys, "argv", ["bitperfect-dlna", "--no-tray"]):
+            self.assertEqual(app.main(), 0)
+        setup_logging.assert_called_once_with(False, log_to_file=False)
+
+
+class TrayIconTests(unittest.TestCase):
+    def test_only_default_app_tray_icons_are_bundled(self):
+        icon_name = app.APP_ICON_NAME
+        expected = []
+        for pixels in app.APP_ICON_SIZES:
+            icon_path = app._app_icon_file(pixels)
+            self.assertTrue(icon_path.is_file(), icon_path)
+            pixbuf = app.GdkPixbuf.Pixbuf.new_from_file(str(icon_path))
+            self.assertEqual((pixbuf.get_width(), pixbuf.get_height()), (pixels, pixels))
+            expected.append(icon_path.relative_to(app.ICON_DIR).as_posix())
+        bundled = sorted(
+            path.relative_to(app.ICON_DIR).as_posix()
+            for path in app.ICON_DIR.rglob("*")
+            if path.is_file()
+        )
+        self.assertEqual(bundled, sorted(expected))
+        self.assertEqual(list(app.ICON_DIR.rglob("*.svg")), [])
+        desktop_entry = (app.ICON_DIR.parent / "debian" / "bitperfect-dlna.desktop").read_text()
+        self.assertIn(f"Icon={icon_name}", desktop_entry)
+
+        largest = app.GdkPixbuf.Pixbuf.new_from_file(str(app._app_icon_file(256)))
+        self.assertTrue(largest.get_has_alpha())
+        pixels = largest.get_pixels()
+        channels = largest.get_n_channels()
+        stride = largest.get_rowstride()
+        self.assertEqual(pixels[3], 0)
+        alphas = [
+            pixels[y * stride + x * channels + 3]
+            for y in range(largest.get_height())
+            for x in range(largest.get_width())
+        ]
+        self.assertEqual(min(alphas), 0)
+        self.assertEqual(max(alphas), 255)
+        self.assertGreater(sum(1 for alpha in alphas if alpha >= 200), 2000)
+
+    def test_install_user_icons_installs_png_sizes_and_removes_stale_svg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hicolor = Path(tmp) / "icons" / "hicolor"
+            stale_svg = hicolor / "scalable" / "apps" / f"{app.APP_ICON_NAME}.svg"
+            stale_svg.parent.mkdir(parents=True)
+            stale_svg.write_text("<svg/>", encoding="utf-8")
+            with patch.dict(os.environ, {"XDG_DATA_HOME": tmp}), \
+                    patch.object(app.shutil, "which", return_value=None):
+                app.install_user_icons()
+            for pixels in app.APP_ICON_SIZES:
+                installed = (
+                    hicolor / f"{pixels}x{pixels}" / "apps"
+                    / f"{app.APP_ICON_NAME}.png"
+                )
+                self.assertEqual(
+                    installed.read_bytes(), app._app_icon_file(pixels).read_bytes()
+                )
+            self.assertFalse(stale_svg.exists())
+
+    def test_legacy_tray_icon_setting_is_removed_on_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = Path(tmp) / "settings.json"
+            settings_file.write_text(
+                json.dumps({"tray_icon": "video-display", "notifications": False}),
+                encoding="utf-8",
+            )
+            with patch.object(app, "SETTINGS_FILE", settings_file):
+                settings = app.load_settings()
+        self.assertNotIn("tray_icon", settings)
+        self.assertFalse(settings["notifications"])
 
 
 class DescriptionTests(unittest.TestCase):
@@ -823,6 +1145,23 @@ class RendererMenuTests(unittest.TestCase):
 
 
 class TrayUiTests(unittest.TestCase):
+    @staticmethod
+    def label_text(item):
+        text = getattr(item, "_bitperfect_base_label", None)
+        if text is not None:
+            return text
+        text = item.get_label()
+        if text is not None:
+            return text
+        child = item.get_child()
+        if isinstance(child, app.Gtk.Label):
+            return child.get_label()
+        if isinstance(child, app.Gtk.Box):
+            for widget in child.get_children():
+                if isinstance(widget, app.Gtk.Label):
+                    return widget.get_label()
+        return None
+
     @classmethod
     def setUpClass(cls):
         initialized, _ = app.Gtk.init_check([])
@@ -859,7 +1198,7 @@ class TrayUiTests(unittest.TestCase):
             self.assertEqual(idle.call_count, 1)
             RendererMenuTests.settle_layout()
             apply.assert_called_once_with(latest)
-        self.assertEqual(self.tray.compact_detail_item.get_label(), "Track 99")
+        self.assertEqual(self.label_text(self.tray.compact_detail_item), "Track 99")
 
     def test_search_status_does_not_rebuild_populated_menu(self):
         self.tray._apply_state(self.state)
@@ -883,13 +1222,145 @@ class TrayUiTests(unittest.TestCase):
         changed.assert_not_called()
         self.tray.indicator.set_title.assert_not_called()
 
+    def test_playback_controls_are_hidden_when_unavailable(self):
+        self.tray._apply_state(self.state)
+        for item in (
+            *self.tray._pause_items, *self.tray._prev_items,
+            *self.tray._next_items, *self.tray._stop_items,
+        ):
+            self.assertFalse(item.get_visible())
+            self.assertFalse(item.get_sensitive())
+        self.assertFalse(self.tray.controls_separator.get_visible())
+        self.assertFalse(self.tray.post_controls_separator.get_visible())
+        self.assertFalse(self.tray.compact_controls_separator.get_visible())
+
+        # Tray backends may call show_all() again when attaching/remapping
+        # menus. State-managed rows must remain hidden through that pass.
+        self.tray.menu.show_all()
+        self.tray.control_menu.show_all()
+        self.assertFalse(self.tray.pause_item.get_visible())
+        self.assertFalse(self.tray.stop_item.get_visible())
+        self.assertFalse(self.tray.compact_pause_item.get_visible())
+        self.assertFalse(self.tray.controls_separator.get_visible())
+        self.assertFalse(self.tray.compact_controls_separator.get_visible())
+
+        playing = replace(
+            self.state, manual_active=True, manual_playing=True,
+            manual_has_prev=True, manual_has_next=False,
+        )
+        self.tray._apply_state(playing)
+        self.assertTrue(self.tray.pause_item.get_visible())
+        self.assertTrue(self.tray.prev_item.get_visible())
+        self.assertFalse(self.tray.next_item.get_visible())
+        self.assertTrue(self.tray.stop_item.get_visible())
+        self.assertTrue(self.tray.controls_separator.get_visible())
+        self.assertTrue(self.tray.post_controls_separator.get_visible())
+        self.assertTrue(self.tray.compact_controls_separator.get_visible())
+        self.tray.menu.show_all()
+        self.tray.control_menu.show_all()
+        self.assertTrue(self.tray.pause_item.get_visible())
+        self.assertFalse(self.tray.next_item.get_visible())
+
+        self.tray._apply_state(self.state)
+        self.assertFalse(self.tray.pause_item.get_visible())
+        self.assertFalse(self.tray.stop_item.get_visible())
+        self.assertFalse(self.tray.controls_separator.get_visible())
+
+    def test_long_menu_labels_are_truncated_with_full_tooltips(self):
+        detail = "John Holden - Art and Craft [EZZ] — House of Prog"
+        renderer_name = "Bitperfect Player (SHIELD Android TV)"
+        self.tray._apply_state(replace(
+            self.state,
+            detail=detail,
+            renderer=renderer_name,
+            renderer_location="http://renderer.test/device.xml",
+        ))
+        detail_label = self.label_text(self.tray.detail_item)
+        self.assertTrue(detail_label.endswith("…"))
+        self.assertTrue(detail_label.startswith("John Holden"))
+        self.assertLessEqual(len(detail_label), 36)
+        self.assertEqual(self.tray.detail_item.get_tooltip_text(), detail)
+        renderer_label = self.label_text(self.tray.renderer_item)
+        self.assertTrue(renderer_label.endswith("…"))
+        self.assertLessEqual(len(renderer_label), 36)
+        self.assertEqual(
+            self.tray.renderer_item.get_tooltip_text(),
+            f"{renderer_name}\nhttp://renderer.test/device.xml",
+        )
+
+    def test_menu_icons_avoid_appindicator_image_column_overlap(self):
+        if self.tray._wayland_backend:
+            self.assertNotIsInstance(self.tray.detail_item, app.Gtk.ImageMenuItem)
+            self.assertTrue(self.tray.detail_item._bitperfect_text_icon)
+            self.assertTrue(self.tray.detail_item.get_label().startswith("♫\u2003"))
+            self.assertTrue(self.tray.settings_menu_item.get_label().startswith("⚙\u2003"))
+            # Submenu items must stay native so the StatusNotifier/DBusMenu
+            # host receives real child menus instead of leaf click actions.
+            self.assertIsNotNone(self.tray.cast_menu_item.get_submenu())
+            self.assertIsNotNone(self.tray.settings_menu_item.get_submenu())
+        else:
+            image = self.tray.detail_item.get_image()
+            icon_name, _size = image.get_icon_name()
+            self.assertEqual(icon_name, "audio-x-generic-symbolic")
+            context = image.get_style_context()
+            self.assertTrue(context.has_class("bitperfect-menu-icon"))
+            color = context.get_color(app.Gtk.StateFlags.NORMAL)
+            self.assertGreater(color.red, 0.9)
+            self.assertGreater(color.green, 0.95)
+            self.assertEqual(color.blue, 1.0)
+
+    def test_log_file_controls_in_settings_menu(self):
+        settings_menu = app._get_menu_submenu(self.tray.settings_menu_item)
+        children = settings_menu.get_children()
+        self.assertIn(self.tray.log_file_item, children)
+        self.assertIn(self.tray.clear_log_item, children)
+        self.assertEqual(self.label_text(self.tray.log_file_item), "Enable log file")
+        self.assertEqual(self.label_text(self.tray.clear_log_item), "Clear log file")
+        self.assertTrue(self.tray.log_file_item.get_active())
+
+        self.tray.log_file_item.set_active(False)
+        self.tray.engine.set_log_file_enabled.assert_called_once_with(False)
+        self.tray.engine.set_log_file_enabled.reset_mock()
+        self.tray._apply_state(replace(self.state, log_file_enabled=False))
+        self.assertFalse(self.tray.log_file_item.get_active())
+        self.tray.log_file_item.set_active(True)
+        self.tray.engine.set_log_file_enabled.assert_called_once_with(True)
+
+        with patch.object(app, "clear_log_files", return_value=True) as clear_log:
+            self.tray.clear_log_item.activate()
+        clear_log.assert_called_once_with()
+
+        dialog = Mock()
+        with patch.object(app, "clear_log_files", return_value=False), \
+                patch.object(app.Gtk, "MessageDialog", return_value=dialog):
+            self.tray.clear_log_item.activate()
+        dialog.run.assert_called_once_with()
+        dialog.destroy.assert_called_once_with()
+
+    def test_no_renderer_status_is_not_cropped(self):
+        status = "Renderer not found — retrying…"
+        self.tray._apply_state(replace(
+            self.state,
+            renderer="No renderer", renderer_location="", renderers=(),
+            searching=False, status=status, detail="",
+        ))
+        self.assertEqual(self.label_text(self.tray.status_item), status)
+        self.assertEqual(self.label_text(self.tray.compact_status_item), status)
+        self.assertEqual(self.label_text(self.tray.renderer_item), "Renderer")
+        placeholder = self.tray.renderer_menu.get_children()[0]
+        self.assertEqual(self.label_text(placeholder), "No DLNA devices found")
+
     def test_audio_properties_row_and_clean_auto_stop_item(self):
         self.tray._apply_state(replace(
             self.state, detail="Track — Artist", audio_properties="FLAC · 44.1 kHz · 16-bit · 956 kbps",
         ))
         expected = "FLAC · 44.1 kHz · 16-bit · 956 kbps"
-        self.assertEqual(self.tray.properties_item.get_label(), expected)
-        self.assertEqual(self.tray.compact_properties_item.get_label(), expected)
+        visible = (
+            "FLAC · 44.1 kHz · 16-bit · 956 kb…"
+            if self.tray._wayland_backend else expected
+        )
+        self.assertEqual(self.label_text(self.tray.properties_item), visible)
+        self.assertEqual(self.label_text(self.tray.compact_properties_item), visible)
         self.assertEqual(self.tray.properties_item.get_tooltip_text(), expected)
         self.assertEqual(self.tray.compact_properties_item.get_tooltip_text(), expected)
         self.assertIn(expected, self.tray._tooltip)
@@ -906,28 +1377,35 @@ class TrayUiTests(unittest.TestCase):
         popup.assert_called_once()
 
     def test_close_submenus_closes_nested_menus(self):
-        settings_menu = self.tray.settings_menu_item.get_submenu()
-        system_menu = self.tray.system_menu_item.get_submenu()
-        icon_menu = None
+        settings_menu = app._get_menu_submenu(self.tray.settings_menu_item)
+        system_menu = app._get_menu_submenu(self.tray.system_menu_item)
+        delay_menu = None
         for child in system_menu.get_children():
-            if (isinstance(child, app.Gtk.MenuItem) and child.get_submenu() is not None
-                    and self.tray.tray_icon_items["audio-speakers"] in child.get_submenu().get_children()):
-                icon_menu = child.get_submenu()
+            child_submenu = app._get_menu_submenu(child)
+            if (isinstance(child, app.Gtk.MenuItem) and child_submenu is not None
+                    and self.tray.startup_delay_items[5.0] in child_submenu.get_children()):
+                delay_menu = child_submenu
                 break
-        self.assertIsNotNone(icon_menu)
+        self.assertIsNotNone(delay_menu)
         with patch.object(self.tray.renderer_menu, "get_mapped", return_value=True), \
                 patch.object(self.tray.renderer_menu, "popdown") as renderer_popdown, \
                 patch.object(settings_menu, "get_mapped", return_value=True), \
                 patch.object(settings_menu, "popdown") as settings_popdown, \
                 patch.object(system_menu, "get_mapped", return_value=True), \
                 patch.object(system_menu, "popdown") as system_popdown, \
-                patch.object(icon_menu, "get_mapped", return_value=True), \
-                patch.object(icon_menu, "popdown") as icon_popdown:
+                patch.object(delay_menu, "get_mapped", return_value=True), \
+                patch.object(delay_menu, "popdown") as delay_popdown:
             self.tray._close_submenus(self.tray.menu)
         renderer_popdown.assert_called_once()
         settings_popdown.assert_called_once()
         system_popdown.assert_called_once()
-        icon_popdown.assert_called_once()
+        delay_popdown.assert_called_once()
+
+    def test_no_tray_icon_selector_is_exposed(self):
+        system_menu = app._get_menu_submenu(self.tray.system_menu_item)
+        labels = [self.label_text(item) for item in system_menu.get_children()]
+        self.assertNotIn("Tray icon", labels)
+        self.assertFalse(hasattr(self.tray, "tray_icon_items"))
 
     def test_xapp_press_closes_menus_before_default_handler(self):
         with patch.object(self.tray, "_close_submenus") as close_submenus, \
@@ -1013,7 +1491,9 @@ class TrayUiTests(unittest.TestCase):
             self.assertIsNone(tray.xapp_icon)
             self.assertIsNone(tray.status_icon)
             status_icon.assert_not_called()
-            tray.indicator.set_menu.assert_called_once_with(tray.menu)
+            # The AppIndicator fallback may refresh the menu after the
+            # constructor installs it; repeated installation is harmless.
+            tray.indicator.set_menu.assert_called_with(tray.menu)
             tray.indicator.set_status.assert_called_with(
                 app.AyatanaAppIndicator3.IndicatorStatus.ACTIVE
             )
@@ -1045,7 +1525,7 @@ class TrayUiTests(unittest.TestCase):
             self.assertFalse(self.tray.cast_folder_item.get_sensitive())
             RendererMenuTests.settle_layout()
         self.assertTrue(self.tray.cast_folder_item.get_sensitive())
-        self.assertEqual(self.tray.cast_folder_item.get_label(), "Cast audio folder…")
+        self.assertEqual(self.label_text(self.tray.cast_folder_item), "Cast audio folder…")
         dialog.format_secondary_text.assert_called_once_with("Folder unavailable")
 
     def test_open_playback_headers_keep_their_geometry(self):

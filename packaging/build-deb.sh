@@ -29,7 +29,7 @@ install -d -m 0755 \
     "$STAGE/usr/bin" \
     "$APP_DIR/icons" \
     "$STAGE/usr/share/applications" \
-    "$STAGE/usr/share/icons/hicolor/scalable/apps" \
+    "$STAGE/usr/share/icons" \
     "$STAGE/usr/share/man/man1" \
     "$DOC_DIR"
 
@@ -37,8 +37,15 @@ for file in bitperfect_dlna.py dlna_cast_file.py dlna_cast_state.py \
             dlna_pulse_cast.py; do
     install -m 0644 "$file" "$APP_DIR/$file"
 done
-install -m 0644 icons/*.svg "$APP_DIR/icons/"
-install -m 0644 icons/*.svg "$STAGE/usr/share/icons/hicolor/scalable/apps/"
+for size_dir in icons/hicolor/*; do
+    [[ -d "$size_dir" ]] || continue
+    size="${size_dir##*/}"
+    install -d -m 0755 \
+        "$APP_DIR/icons/hicolor/$size/apps" \
+        "$STAGE/usr/share/icons/hicolor/$size/apps"
+    install -m 0644 "$size_dir/apps/"*.png "$APP_DIR/icons/hicolor/$size/apps/"
+    install -m 0644 "$size_dir/apps/"*.png "$STAGE/usr/share/icons/hicolor/$size/apps/"
+done
 install -m 0644 debian/bitperfect-dlna.desktop "$STAGE/usr/share/applications/"
 install -m 0644 debian/bitperfect-dlna.1 "$STAGE/usr/share/man/man1/"
 install -m 0644 debian/copyright "$DOC_DIR/copyright"
