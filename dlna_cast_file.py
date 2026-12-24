@@ -6,7 +6,8 @@ Play to the discovered UPnP/DLNA MediaRenderer. Nothing goes through
 PulseAudio/PipeWire and nothing is transcoded, so a lossless source (FLAC/WAV)
 reaches the renderer bit-exactly; whether the DAC output is bit-perfect then
 depends on the renderer's audio output mode (use Bit-perfect USB driver / DAC
-and keep the DLNA volume at 100, which this script sets).
+and keep the DLNA volume at 100). Renderer volume and mute are preserved
+by default; --force-unity-gain explicitly sets volume to 100 without unmuting.
 
     python3 dlna_cast_file.py ~/Music/album/01.flac
     python3 dlna_cast_file.py track.flac --location http://192.168.1.212:49494/device.xml
@@ -387,6 +388,8 @@ def main() -> int:
     parser.add_argument("--title", default="", help="override track title")
     parser.add_argument("--artist", default="", help="override track artist")
     parser.add_argument("--album", default="", help="override track album")
+    parser.add_argument("--force-unity-gain", action="store_true",
+                        help="set renderer volume to 100 (requires independent safe hardware volume control; preserves mute)")
     parser.add_argument("--no-wait", action="store_true",
                         help="keep the server running until Ctrl+C instead of exiting when playback ends")
     args = parser.parse_args()
@@ -455,15 +458,7 @@ def main() -> int:
         override_written = True
         time.sleep(0.5)
 
-        # Unity volume / unmuted keeps the renderer's output unattenuated.
-        if renderer.rendering_control and renderer.rendering_control_type:
-            try:
-                bridge.soap_call(renderer.rendering_control, renderer.rendering_control_type,
-                                 "SetMute", {"InstanceID": "0", "Channel": "Master", "DesiredMute": "0"})
-                bridge.soap_call(renderer.rendering_control, renderer.rendering_control_type,
-                                 "SetVolume", {"InstanceID": "0", "Channel": "Master", "DesiredVolume": "100"})
-            except Exception:
-                pass
+        bridge.apply_renderer_volume_policy(renderer, force_unity_gain=args.force_unity_gain)
 
         bridge.soap_call(renderer.avtransport_control, renderer.avtransport_type,
                          "SetAVTransportURI", {

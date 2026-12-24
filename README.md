@@ -58,11 +58,13 @@ python3 dlna_cast_file.py ~/Music/album/01.flac
 
 It starts a temporary HTTP server on the laptop (with Range support for
 seeking), discovers the renderer via SSDP (or pass `--location
-http://<renderer-ip>:49494/device.xml`), sends the file URL and metadata, sets
-the renderer's volume to 100 / unmuted, and exits when playback ends or on
-Ctrl+C. FLAC, WAV, MP3, AAC, OGG/Opus, APE, WavPack and DSF/DFF are served
+http://<renderer-ip>:49494/device.xml`), sends the file URL and metadata,
+preserves the renderer’s existing volume and mute state, and exits when
+playback ends or on Ctrl+C. FLAC, WAV, MP3, AAC, OGG/Opus, APE, WavPack and DSF/DFF are served
 with their original extension and MIME type. It also accepts `http(s)` stream
-URLs and `file:` URIs.
+URLs and `file:` URIs. The optional `--force-unity-gain` flag sets the
+renderer volume to 100 at cast start but never unmutes it. Enable it only
+with independent hardware volume control set to a safe level.
 
 Fooyin's Run Services plugin can also launch
 `python3 /path/to/Bitperfect-DLNA/dlna_cast_file.py "%filepath%"` for a single
@@ -118,7 +120,8 @@ unifies the player bridges, direct file casting and system-audio fallback:
   settings and displayed in the parent menu row. Device tooltips include
   the full name and description URL.
 * **Settings** submenu: groups **Mode**, **Compatibility stream** (FLAC/Opus
-  and Opus bitrate), **Discovery** (SSDP/cached/manual method, scan timeout,
+  and Opus bitrate), **Force 100% renderer volume (bit-perfect)** (off by
+  default; changes volume at cast start/restore but preserves mute), **Discovery** (SSDP/cached/manual method, scan timeout,
   retry interval, manual URL, remembered renderers), **System integration**
   (notifications, restore output, startup delay, tray icon), **Use as system
   default output**, and **Start automatically on login**.
@@ -177,9 +180,13 @@ only create the sink and route apps manually, or `--location
 http://<renderer-ip>:49494/device.xml` if SSDP discovery is blocked. Ctrl+C
 stops casting and restores the previous default sink.
 
-DLNA volume and mute are applied digitally by the player. The output is
-bit-perfect only at volume 100 / unmuted, so keep the controller's volume at
-maximum if you want an untouched signal.
+DLNA volume and mute are applied digitally by the player. The direct file
+path is bit-perfect only at volume 100 / unmuted; use an independent hardware
+volume control at a safe level. The tray app and both CLIs preserve renderer
+volume and mute by default (including stream restoration). The tray setting
+or either CLI's `--force-unity-gain` flag explicitly opts in to setting
+renderer volume to 100; neither changes mute. System-audio compatibility
+mode is not bit-perfect, even at unity gain.
 
 ## Packaging (Debian/Ubuntu/Mint)
 

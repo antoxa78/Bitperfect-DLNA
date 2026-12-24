@@ -175,6 +175,7 @@ DEFAULT_SETTINGS = {
     "compat_codec": "flac",
     "compat_bitrate": "192k",
     "manual_auto_stop": True,
+    "force_unity_gain": False,
     "discovery_method": "ssdp",
     "discovery_timeout": 1.5,
     "discovery_retry_interval": 5.0,
@@ -246,6 +247,8 @@ def load_settings() -> dict:
         settings["compat_bitrate"] = "192k"
     settings.pop("mpris_priority", None)
     settings["manual_auto_stop"] = bool(settings.get("manual_auto_stop", True))
+    # Only an explicit JSON true opts in to overriding renderer volume.
+    settings["force_unity_gain"] = settings.get("force_unity_gain") is True
     settings["notifications"] = bool(settings.get("notifications", True))
     settings["restore_default_sink_on_quit"] = bool(
         settings.get("restore_default_sink_on_quit", True)
@@ -815,6 +818,7 @@ class UiState:
     compat_codec: str = "flac"
     compat_bitrate: str = "192k"
     manual_auto_stop: bool = True
+    force_unity_gain: bool = False
     discovery_method: str = "ssdp"
     discovery_timeout: float = 1.5
     discovery_retry_interval: float = 5.0
@@ -969,6 +973,15 @@ class Engine:
                 self.settings["manual_auto_stop"] = enabled
                 save_settings(self.settings)
                 LOG.info("Manual cast auto-stop: %s", enabled)
+        self._wake.set()
+
+    def set_force_unity_gain(self, enabled: bool) -> None:
+        with self._lock:
+            if self.settings.get("force_unity_gain") != enabled:
+                self.settings["force_unity_gain"] = enabled
+                save_settings(self.settings)
+                LOG.info("Force renderer volume to 100%%: %s", enabled)
+        # Applies to future cast starts/restores, not to current playback.
         self._wake.set()
 
     def set_discovery_method(self, method: str) -> None:
@@ -1407,17 +1420,9 @@ class Engine:
         return state, uri
 
     def _ensure_volume(self, renderer: core.Renderer) -> None:
-        if not (renderer.rendering_control and renderer.rendering_control_type):
-            return
-        try:
-            core.soap_call(renderer.rendering_control, renderer.rendering_control_type,
-                           "SetMute", {"InstanceID": "0", "Channel": "Master", "DesiredMute": "0"},
-                           timeout=2.0)
-            core.soap_call(renderer.rendering_control, renderer.rendering_control_type,
-                           "SetVolume", {"InstanceID": "0", "Channel": "Master", "DesiredVolume": "100"},
-                           timeout=2.0)
-        except Exception as exc:
-            LOG.debug("Volume setup failed: %s", exc)
+        core.apply_renderer_volume_policy(
+            renderer, force_unity_gain=self.settings.get("force_unity_gain") is True
+        )
 
     def _try_seek(self, renderer: core.Renderer, position_us: int) -> None:
         try:
@@ -2256,6 +2261,7 @@ class Engine:
             compat_codec=self.settings.get("compat_codec", "flac"),
             compat_bitrate=self.settings.get("compat_bitrate", "192k"),
             manual_auto_stop=bool(self.settings.get("manual_auto_stop", True)),
+            force_unity_gain=self.settings.get("force_unity_gain") is True,
             discovery_method=self.settings.get("discovery_method", "ssdp"),
             discovery_timeout=float(self.settings.get("discovery_timeout", 1.5)),
             discovery_retry_interval=float(
@@ -2952,9 +2958,17 @@ class TrayApp:
         self.cast_menu_item = _icon_menu_item("Cast", "audio-x-generic")
         self.cast_menu_item.set_submenu(cast_menu)
 
+        self.force_unity_item = _icon_check_item("Force 100% renderer volume (bit-perfect)")
+        self.force_unity_item.set_tooltip_text(
+            "Only enable with safe, independent hardware volume control. "
+            "Applies on cast start or restore; never changes mute."
+        )
+        self.force_unity_item.connect("toggled", self._on_force_unity_toggled)
+
         settings_menu = Gtk.Menu()
         settings_menu.append(self.mode_menu_item)
         settings_menu.append(self.compat_menu_item)
+        settings_menu.append(self.force_unity_item)
         settings_menu.append(self.discovery_menu_item)
         settings_menu.append(self.system_menu_item)
         settings_menu.append(Gtk.SeparatorMenuItem())
@@ -3272,6 +3286,7 @@ class TrayApp:
             for field, item in (
                 ("use_default_sink", self.default_item),
                 ("manual_auto_stop", self.manual_auto_item),
+                ("force_unity_gain", self.force_unity_item),
                 ("notifications", self.notifications_item),
                 ("restore_default_sink_on_quit", self.restore_sink_item),
             ):
@@ -3375,6 +3390,11 @@ class TrayApp:
         if self._updating:
             return
         self.engine.set_manual_auto_stop(bool(widget.get_active()))
+
+    def _on_force_unity_toggled(self, widget: Gtk.CheckMenuItem) -> None:
+        if self._updating:
+            return
+        self.engine.set_force_unity_gain(bool(widget.get_active()))
 
     def _on_discovery_method_toggled(self, widget: Gtk.CheckMenuItem, method: str) -> None:
         if self._updating or not widget.get_active():

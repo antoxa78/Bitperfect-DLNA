@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import logging
 import os
 import re
 import shutil
@@ -366,17 +367,23 @@ def build_didl(url: str, title: str, mime: str) -> str:
     )
 
 
-def start_renderer_playback(renderer: Renderer, stream_url: str, mime: str) -> None:
-    # Make sure the renderer is audible at unity; system volume (the Pulse
-    # sink) is then the single volume control for the stream.
-    if renderer.rendering_control and renderer.rendering_control_type:
-        try:
-            soap_call(renderer.rendering_control, renderer.rendering_control_type, "SetMute",
-                      {"InstanceID": "0", "Channel": "Master", "DesiredMute": "0"})
-            soap_call(renderer.rendering_control, renderer.rendering_control_type, "SetVolume",
-                      {"InstanceID": "0", "Channel": "Master", "DesiredVolume": "100"})
-        except Exception:
-            pass
+def apply_renderer_volume_policy(renderer: Renderer, *, force_unity_gain: bool = False) -> None:
+    """Preserve volume and mute by default; opt-in only changes volume."""
+    if force_unity_gain is not True:
+        return
+    if not (renderer.rendering_control and renderer.rendering_control_type):
+        return
+    try:
+        soap_call(renderer.rendering_control, renderer.rendering_control_type, "SetVolume",
+                  {"InstanceID": "0", "Channel": "Master", "DesiredVolume": "100"},
+                  timeout=2.0)
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Volume setup failed: %s", exc)
+
+
+def start_renderer_playback(renderer: Renderer, stream_url: str, mime: str,
+                            *, force_unity_gain: bool = False) -> None:
+    apply_renderer_volume_policy(renderer, force_unity_gain=force_unity_gain)
     didl = build_didl(stream_url, "Laptop audio", mime)
     soap_call(renderer.avtransport_control, renderer.avtransport_type, "SetAVTransportURI", {
         "InstanceID": "0",
@@ -743,6 +750,8 @@ def main() -> int:
                         help="keep playing through the current speakers too (combined sink)")
     parser.add_argument("--no-switch-default", action="store_true",
                         help="create the sink but do not make it the default / move existing streams")
+    parser.add_argument("--force-unity-gain", action="store_true",
+                        help="set renderer volume to 100 (requires independent safe hardware volume control; preserves mute)")
     parser.add_argument("--verbose", "-v", action="store_true", help="log encoder and stream details")
     args = parser.parse_args()
 
@@ -777,7 +786,8 @@ def main() -> int:
         pulse.setup()
         pulse.move_existing_streams()
         server.start()
-        start_renderer_playback(renderer, stream_url, server.mime)
+        start_renderer_playback(renderer, stream_url, server.mime,
+                                force_unity_gain=args.force_unity_gain)
         started_renderer = True
 
         log(f"Renderer : {renderer.friendly_name} ({renderer.location})")

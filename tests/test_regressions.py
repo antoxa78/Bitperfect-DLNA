@@ -24,6 +24,89 @@ def renderer(location="http://renderer.test/device.xml", udn="uuid:renderer"):
     )
 
 
+def volume_capable_renderer():
+    return replace(
+        renderer(), rendering_control="http://renderer.test/rendering",
+        rendering_control_type="urn:schemas-upnp-org:service:RenderingControl:1",
+    )
+
+
+class RendererVolumePolicyTests(unittest.TestCase):
+    def test_defaults_and_existing_config_preserve_volume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            with patch.object(app, "SETTINGS_FILE", path):
+                self.assertFalse(app.load_settings()["force_unity_gain"])
+                for value, expected in ((False, False), (True, True), ("true", False),
+                                        ("false", False), (1, False), (None, False)):
+                    with self.subTest(value=value):
+                        path.write_text(json.dumps({"force_unity_gain": value}))
+                        self.assertIs(app.load_settings()["force_unity_gain"], expected)
+                # Existing installations without the setting are safe too.
+                path.write_text(json.dumps({"mode": "bitperfect"}))
+                self.assertFalse(app.load_settings()["force_unity_gain"])
+
+    def test_renderer_policy_does_not_unmute_even_at_unity(self):
+        device = volume_capable_renderer()
+        with patch.object(core, "soap_call") as soap:
+            core.apply_renderer_volume_policy(device)
+            soap.assert_not_called()
+            core.apply_renderer_volume_policy(device, force_unity_gain=True)
+            soap.assert_called_once_with(
+                device.rendering_control, device.rendering_control_type, "SetVolume",
+                {"InstanceID": "0", "Channel": "Master", "DesiredVolume": "100"},
+                timeout=2.0,
+            )
+            soap.reset_mock()
+            core.apply_renderer_volume_policy(renderer(), force_unity_gain=True)
+            soap.assert_not_called()
+            soap.side_effect = OSError("renderer offline")
+            core.apply_renderer_volume_policy(device, force_unity_gain=True)
+
+    def test_direct_cli_volume_policy(self):
+        device = volume_capable_renderer()
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), \
+                    patch.object(sys, "argv", ["cast", "https://radio.test/stream"] +
+                                 (["--force-unity-gain"] if enabled else [])), \
+                    patch.object(core, "resolve_renderer", return_value=device), \
+                    patch.object(direct.signal, "signal"), \
+                    patch.object(direct.cast_state, "write_override"), \
+                    patch.object(direct.time, "sleep"), \
+                    patch.object(core, "soap_call") as soap, \
+                    patch("sys.stdout", new=io.StringIO()):
+                self.assertEqual(direct.main(), 0)
+                self.assertEqual(
+                    [c.args[2] for c in soap.call_args_list],
+                    (["SetVolume"] if enabled else []) + ["SetAVTransportURI", "Play"],
+                )
+
+    def test_pulse_cli_volume_policy(self):
+        device = volume_capable_renderer()
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), \
+                    patch.object(sys, "argv", ["pulse-cast"] +
+                                 (["--force-unity-gain"] if enabled else [])), \
+                    patch.object(core.shutil, "which", return_value="/usr/bin/tool"), \
+                    patch.object(core, "resolve_renderer", return_value=device), \
+                    patch.object(core, "PulseRouter"), \
+                    patch.object(core, "StreamServer") as stream, \
+                    patch.object(core, "local_ip_for", return_value="127.0.0.1"), \
+                    patch.object(core.signal, "signal"), \
+                    patch.object(core.threading, "Event") as event, \
+                    patch.object(core, "soap_call") as soap, \
+                    patch.object(core, "log"):
+                stream.return_value.port = 12345
+                stream.return_value.stream_path = "/stream"
+                stream.return_value.mime = "audio/flac"
+                event.return_value.wait.return_value = True
+                self.assertEqual(core.main(), 0)
+                self.assertEqual(
+                    [c.args[2] for c in soap.call_args_list],
+                    (["SetVolume"] if enabled else []) + ["SetAVTransportURI", "Play", "Stop"],
+                )
+
+
 class EngineTests(unittest.TestCase):
     def setUp(self):
         self.settings = copy.deepcopy(app.DEFAULT_SETTINGS)
@@ -38,6 +121,47 @@ class EngineTests(unittest.TestCase):
         self.engine.pulse = Mock()
         self.engine.monitor = Mock()
         self.engine.monitor.poll.return_value = []
+
+    def test_force_unity_setting_persists_without_touching_playback(self):
+        with patch.object(core, "soap_call") as soap:
+            self.engine.set_force_unity_gain(True)
+            self.engine._publish()
+            self.assertTrue(self.settings["force_unity_gain"])
+            self.assertTrue(self.states[-1].force_unity_gain)
+            app.save_settings.assert_called_once_with(self.settings)
+            soap.assert_not_called()
+            self.engine.set_force_unity_gain(False)
+            self.engine._publish()
+            self.assertFalse(self.states[-1].force_unity_gain)
+            soap.assert_not_called()
+
+    def test_all_tray_cast_start_and_restore_paths_obey_volume_policy(self):
+        device = volume_capable_renderer()
+        url = "https://radio.test/stream"
+        info = {"kind": "url", "source": url, "key": f"url:{url}",
+                "bus": "org.mpris.MediaPlayer2.test", "metadata": {"title": "Track"}}
+        self.engine._call = Mock()
+        stream = Mock(port=12345, stream_path="/stream", mime="audio/flac")
+        for enabled in (False, True):
+            self.settings["force_unity_gain"] = enabled
+            with patch.object(core, "soap_call") as soap, \
+                    patch.object(direct, "probe_stream_metadata", return_value={}), \
+                    patch.object(core, "StreamServer", return_value=stream), \
+                    patch.object(core, "local_ip_for", return_value="127.0.0.1"):
+                for name, action in (
+                    ("manual", lambda: self.engine._start_manual(device, url)),
+                    ("mpris start", lambda: self.engine._mpris_start(device, info, 0)),
+                    ("mpris restore", lambda: self.engine._mpris_restore(device, info["metadata"], 0)),
+                    ("compat start", lambda: self.engine._start_compat(device)),
+                    ("compat restore", lambda: self.engine._compat_restore(device)),
+                ):
+                    with self.subTest(enabled=enabled, path=name):
+                        soap.reset_mock()
+                        action()
+                        self.assertEqual(
+                            [c.args[2] for c in soap.call_args_list],
+                            ["SetVolume"] if enabled else [],
+                        )
 
     def remember_selection(self, device):
         self.settings["renderer_location"] = device.location
@@ -839,6 +963,21 @@ class TrayUiTests(unittest.TestCase):
             status="Idle", renderer_location="http://renderer.test",
             renderers=(("Living room", "http://renderer.test"),),
         )
+
+    def test_force_unity_gain_menu_updates_and_toggles(self):
+        self.tray._apply_state(self.state)
+        item = self.tray.force_unity_item
+        self.assertIn(item, self.tray.settings_menu_item.get_submenu().get_children())
+        self.assertFalse(item.get_active())
+        self.tray.engine.set_force_unity_gain.assert_not_called()
+        item.set_active(True)
+        self.tray.engine.set_force_unity_gain.assert_called_once_with(True)
+        self.tray.engine.reset_mock()
+        self.tray._apply_state(replace(self.state, force_unity_gain=True))
+        self.assertTrue(item.get_active())
+        self.tray._apply_state(self.state)
+        self.assertFalse(item.get_active())
+        self.tray.engine.set_force_unity_gain.assert_not_called()
 
     def test_state_burst_applies_only_latest_snapshot(self):
         with patch.object(app.GLib, "idle_add", wraps=app.GLib.idle_add) as idle, \
