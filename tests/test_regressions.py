@@ -87,6 +87,41 @@ class EngineTests(unittest.TestCase):
         self.engine._release_compat(device, stop=True)
         self.engine._call.assert_not_called()
 
+    def test_direct_alsa_mpris_player_is_muted_via_mpris_volume(self):
+        self.engine.monitor.set_volume.return_value = True
+        info = {
+            "bus": "org.mpris.MediaPlayer2.rustradio",
+            "suffix": "rustradio",
+            "identity": "Rust Radio",
+            "volume": 1.0,
+        }
+        self.engine._mute_mpris_local_output(info)
+        self.engine.monitor.set_volume.assert_called_once_with(
+            "org.mpris.MediaPlayer2.rustradio", 0.0
+        )
+        self.assertEqual(
+            self.engine.mpris_muted_bus, "org.mpris.MediaPlayer2.rustradio"
+        )
+        self.assertEqual(self.engine.mpris_muted_volume, 1.0)
+        # Polling the now-muted player must not overwrite the saved volume.
+        self.engine._mute_mpris_local_output({**info, "volume": 0.0})
+        self.assertEqual(self.engine.monitor.set_volume.call_count, 1)
+        self.engine._restore_mpris_local_mute()
+        self.engine.monitor.set_volume.assert_called_with(
+            "org.mpris.MediaPlayer2.rustradio", 1.0
+        )
+        self.assertIsNone(self.engine.mpris_muted_bus)
+
+    def test_mpris_pulse_input_detection(self):
+        info = {"suffix": "rustradio", "identity": "Rust Radio"}
+        self.assertTrue(app.Engine._mpris_has_pulse_input(
+            info, [{"app": "rust-radio"}]
+        ))
+        self.assertFalse(app.Engine._mpris_has_pulse_input(
+            info, [{"app": "firefox"}]
+        ))
+        self.assertFalse(app.Engine._mpris_has_pulse_input(info, []))
+
     def test_active_cast_cleanup_stops_once(self):
         device = renderer()
         for attribute, release in (
@@ -1333,6 +1368,20 @@ class PulseOutputsTests(unittest.TestCase):
         self.assertEqual(commands.count(("list", "sink-inputs")), 1)
         self.assertIn(("move-sink-input", "11", "bitperfect_dlna_silent"), commands)
         self.assertEqual(len(commands), 3)
+
+    def test_mpris_set_volume_sets_property(self):
+        monitor = app.MprisMonitor.__new__(app.MprisMonitor)
+        monitor.bus = Mock()
+        self.assertTrue(monitor.set_volume(
+            "org.mpris.MediaPlayer2.rustradio", 0.0
+        ))
+        args = monitor.bus.call_sync.call_args.args
+        self.assertEqual(args[0], "org.mpris.MediaPlayer2.rustradio")
+        self.assertEqual(args[3], "Set")
+        self.assertEqual(
+            args[4].unpack(),
+            (app.PLAYER_IFACE, "Volume", 0.0),
+        )
 
     def test_mpris_poll_uses_get_all_for_player_properties(self):
         monitor = app.MprisMonitor.__new__(app.MprisMonitor)

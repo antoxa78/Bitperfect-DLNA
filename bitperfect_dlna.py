@@ -887,6 +887,24 @@ class MprisMonitor:
         )
         return result.unpack()[0]
 
+    def set_volume(self, bus_name: str, volume: float) -> bool:
+        """Set an MPRIS player's Volume property (used to mute direct-ALSA
+        players that PulseAudio cannot route to the silent sink)."""
+        try:
+            self.bus.call_sync(
+                bus_name, MPRIS_PATH,
+                "org.freedesktop.DBus.Properties", "Set",
+                GLib.Variant("(ssv)", (
+                    PLAYER_IFACE, "Volume", GLib.Variant("d", float(volume)),
+                )),
+                GLib.VariantType("()"),
+                Gio.DBusCallFlags.NONE, 600, None,
+            )
+            return True
+        except Exception as exc:
+            LOG.debug("MPRIS Set Volume %.2f failed for %s: %s", volume, bus_name, exc)
+            return False
+
     def poll(self) -> List[dict]:
         try:
             names_result = self.bus.call_sync(
@@ -920,13 +938,22 @@ class MprisMonitor:
                 status = str(properties.get("PlaybackStatus") or "")
                 metadata = properties.get("Metadata") or {}
                 position = int(properties.get("Position") or 0)
+                volume_value = properties.get("Volume")
             except Exception:
                 try:
                     status = str(self._get(bus_name, PLAYER_IFACE, "PlaybackStatus"))
                     metadata = self._get(bus_name, PLAYER_IFACE, "Metadata") or {}
                     position = int(self._get(bus_name, PLAYER_IFACE, "Position") or 0)
+                    try:
+                        volume_value = self._get(bus_name, PLAYER_IFACE, "Volume")
+                    except Exception:
+                        volume_value = 1.0
                 except Exception:
                     continue
+            try:
+                volume = float(volume_value) if volume_value is not None else 1.0
+            except (TypeError, ValueError):
+                volume = 1.0
             players.append({
                 "bus": bus_name,
                 "suffix": suffix,
@@ -934,6 +961,7 @@ class MprisMonitor:
                 "status": status,
                 "meta": metadata,
                 "position_us": position,
+                "volume": volume,
             })
         for name in list(self.identity_cache):
             if name not in live:
@@ -1091,6 +1119,8 @@ class Engine:
         # paused instead of being auto-resumed.
         self.mpris_paused_by_source = False
         self.mpris_player_bus: Optional[str] = None
+        self.mpris_muted_bus: Optional[str] = None
+        self.mpris_muted_volume: float = 1.0
         self.mpris_hist: Optional[dict] = None
         self.mpris_seen_active = False
         # Set when playback is stopped on the renderer itself; prevents the
@@ -1714,12 +1744,17 @@ class Engine:
             artist = ", ".join(str(x) for x in artist_value if str(x))
         else:
             artist = str(artist_value or "")
+        try:
+            volume = float(player.get("volume", 1.0))
+        except (TypeError, ValueError):
+            volume = 1.0
         info = {
             "bus": player["bus"],
             "suffix": player["suffix"],
             "identity": player["identity"],
             "status": player["status"],
             "position_us": int(player.get("position_us") or 0),
+            "volume": volume,
             "metadata": {
                 "title": str(meta.get("xesam:title") or ""),
                 "artist": artist,
@@ -1772,7 +1807,51 @@ class Engine:
 
     # ── MPRIS casting ────────────────────────────────────────────────────
 
+    @staticmethod
+    def _mpris_has_pulse_input(info: dict, sink_inputs: List[dict]) -> bool:
+        names = set()
+        for candidate in (info.get("suffix"), info.get("identity")):
+            text = str(candidate or "").strip().lower()
+            if text:
+                names.add(PulseOutputs._norm_app(text))
+        names.discard("")
+        if not names:
+            return False
+        return any(
+            PulseOutputs._norm_app(str(inp.get("app") or "")) in names
+            for inp in (sink_inputs or [])
+        )
+
+    def _restore_mpris_local_mute(self) -> None:
+        bus = self.mpris_muted_bus
+        volume = self.mpris_muted_volume
+        self.mpris_muted_bus = None
+        self.mpris_muted_volume = 1.0
+        if bus and self.monitor is not None:
+            if self.monitor.set_volume(bus, volume):
+                LOG.info("Restored local MPRIS volume for %s -> %.2f", bus, volume)
+
+    def _mute_mpris_local_output(self, info: dict) -> None:
+        bus = info.get("bus")
+        if not bus or self.mpris_muted_bus == bus:
+            return
+        self._restore_mpris_local_mute()
+        try:
+            volume = float(info.get("volume", 1.0))
+        except (TypeError, ValueError):
+            volume = 1.0
+        if volume <= 0.0:
+            volume = 1.0
+        if self.monitor is not None and self.monitor.set_volume(bus, 0.0):
+            self.mpris_muted_bus = bus
+            self.mpris_muted_volume = volume
+            LOG.info(
+                "Muted local MPRIS output for %s while casting directly",
+                info.get("identity") or info.get("suffix") or bus,
+            )
+
     def _release_mpris(self, renderer: Optional[core.Renderer], stop: bool) -> None:
+        self._restore_mpris_local_mute()
         if stop and renderer is not None and self.mpris_key is not None:
             try:
                 self._call(renderer, "Stop", {"InstanceID": "0"}, timeout=2.0)
@@ -2934,6 +3013,8 @@ class Engine:
 
         mode = self.settings.get("mode", "auto")
         sink_inputs = self.pulse.route_mpris_inputs(mpris_names, mode, sink_indices)
+        for info in infos:
+            info["direct_audio"] = not self._mpris_has_pulse_input(info, sink_inputs)
 
         with self._lock:
             default_dirty = self._default_dirty
@@ -3110,6 +3191,14 @@ class Engine:
                 external = False
                 if selected is not None:
                     external = self._handle_mpris(renderer, selected, mstate or "") is True
+                    cast_active = (
+                        self.mpris_key is not None
+                        and selected.get("key") == self.mpris_key
+                    )
+                    if cast_active and selected.get("direct_audio"):
+                        self._mute_mpris_local_output(selected)
+                    else:
+                        self._restore_mpris_local_mute()
                     metadata = selected["metadata"]
                     title = metadata.get("title") or ""
                     artist = metadata.get("artist") or ""
