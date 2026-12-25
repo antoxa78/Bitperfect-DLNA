@@ -312,7 +312,7 @@ def guess_url_mime(url: str) -> str:
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -391,6 +391,7 @@ DEFAULT_SETTINGS = {
     "restore_default_sink_on_quit": True,
     "log_file_enabled": True,
     "startup_delay": 0.0,
+    "last_cast_dir": None,
 }
 
 
@@ -639,9 +640,16 @@ class PulseOutputs:
 
     @staticmethod
     def pactl(*args: str) -> subprocess.CompletedProcess:
+        # The output is parsed, so keep its labels untranslated.
+        env = dict(os.environ)
+        lc_all = env.pop("LC_ALL", None)
+        if lc_all:
+            env["LC_CTYPE"] = lc_all
+        env["LC_MESSAGES"] = "C"
+        env.pop("LANGUAGE", None)
         try:
             return subprocess.run(
-                ["pactl", *args], text=True,
+                ["pactl", *args], text=True, env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
             )
         except Exception as exc:
@@ -1062,6 +1070,8 @@ class UiState:
 
 class Engine:
     TICK_SECONDS = 0.35
+    # Nothing playing or casting: poll less to save wakeups and pactl spawns.
+    IDLE_TICK_SECONDS = 1.0
     RENDERER_FAILURE_GRACE_SECONDS = 10.0
 
     def __init__(self, on_state, on_notify=None):
@@ -1073,6 +1083,7 @@ class Engine:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._next_wait = self.TICK_SECONDS
         self._lock = threading.Lock()
         self._pending_manual: Optional[List[str]] = None
         self._cancel_manual_request = False
@@ -1405,6 +1416,12 @@ class Engine:
                 save_settings(self.settings)
                 LOG.info("Startup delay set to %.1fs", delay)
         self._wake.set()
+
+    def remember_cast_dir(self, folder: str) -> None:
+        with self._lock:
+            if self.settings.get("last_cast_dir") != folder:
+                self.settings["last_cast_dir"] = folder
+                save_settings(self.settings)
 
     def request_manual_files(self, paths: List[str]) -> None:
         paths = [p for p in paths if p]
@@ -2947,6 +2964,7 @@ class Engine:
         self._clear_stop_suppressions()
 
     def _tick(self) -> None:
+        self._next_wait = self.TICK_SECONDS
         sink_indices = self.pulse.ensure_sinks()
 
         # Apply UI-triggered rediscovery / discovery-setting changes.
@@ -3244,6 +3262,8 @@ class Engine:
                     except Exception:
                         pass
                 self._set_ui("Idle")
+                if not self.manual_active:
+                    self._next_wait = self.IDLE_TICK_SECONDS
         except Exception as exc:
             self._handle_renderer_error(exc)
         else:
@@ -3267,7 +3287,7 @@ class Engine:
                     LOG.exception("Unhandled engine tick error")
                     self._set_ui("Error — retrying…")
                     self._publish()
-                self._wake.wait(self.TICK_SECONDS)
+                self._wake.wait(self._next_wait)
                 self._wake.clear()
         finally:
             self._cleanup()
@@ -3617,6 +3637,7 @@ class TrayApp:
         self._state: Optional[UiState] = None
         self._updating = False
         self._quitting = False
+        self._chooser = None
         self._state_lock = threading.Lock()
         self._pending_state: Optional[UiState] = None
         self._state_update_id = 0
@@ -4649,6 +4670,27 @@ class TrayApp:
         dialog.show_all()
         dialog.present()
 
+    def _run_chooser(self, dialog) -> Optional[List[str]]:
+        """Run one file chooser at a time, reopening in the last used folder."""
+        if self._chooser is not None:
+            dialog.destroy()
+            self._chooser.present()
+            return None
+        last = self.engine.settings.get("last_cast_dir")
+        if isinstance(last, str) and os.path.isdir(last):
+            dialog.set_current_folder(last)
+        self._chooser = dialog
+        try:
+            if dialog.run() != Gtk.ResponseType.OK:
+                return None
+            current = dialog.get_current_folder()
+            if current:
+                self.engine.remember_cast_dir(current)
+            return dialog.get_filenames()
+        finally:
+            self._chooser = None
+            dialog.destroy()
+
     def _on_cast_file(self, *_args) -> None:
         dialog = Gtk.FileChooserDialog(
             title="Cast audio files",
@@ -4671,9 +4713,7 @@ class TrayApp:
         all_filter.set_name("All files")
         all_filter.add_pattern("*")
         dialog.add_filter(all_filter)
-        response = dialog.run()
-        filenames = dialog.get_filenames() if response == Gtk.ResponseType.OK else []
-        dialog.destroy()
+        filenames = self._run_chooser(dialog)
         if filenames:
             self.engine.request_manual_files(filenames)
 
@@ -4684,9 +4724,8 @@ class TrayApp:
         )
         dialog.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Cast", Gtk.ResponseType.OK)
         dialog.set_default_response(Gtk.ResponseType.OK)
-        response = dialog.run()
-        folder = dialog.get_filename() if response == Gtk.ResponseType.OK else None
-        dialog.destroy()
+        selected = self._run_chooser(dialog)
+        folder = selected[0] if selected else None
         if not folder:
             return
         def on_files(files):

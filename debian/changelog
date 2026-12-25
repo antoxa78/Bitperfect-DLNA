@@ -1,3 +1,13 @@
+bitperfect-dlna (1.0.8) stable; urgency=medium
+
+  * Remember the last used folder in the cast file and cast folder
+    choosers, and prevent multiple chooser dialogs from opening at once.
+  * Keep pactl output untranslated so PulseAudio parsing works under
+    non-English locales.
+  * Poll less frequently while idle to reduce wakeups and pactl spawns.
+
+ -- Anton <anton.b1978@gmail.com>  Fri, 25 Dec 2026 16:08:00 +0200
+
 bitperfect-dlna (1.0.7) stable; urgency=medium
 
   * Mute direct-ALSA MPRIS players (such as Rust Radio in bit-perfect
