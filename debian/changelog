@@ -1,3 +1,38 @@
+bitperfect-dlna (1.0.5) stable; urgency=medium
+
+  * Yield the renderer when local playback starts directly on the player
+    instead of restoring the MPRIS, compatibility, or manual DLNA cast.
+  * Detect external renderer playback from CurrentURI and release/suppress
+    the active cast without sending Stop/Play, while allowing an explicit
+    new MPRIS cast from the PC to take the renderer back.
+  * Show "Playing on renderer" in the tray while external playback is active.
+
+ -- Anton <anton.b1978@gmail.com>  Fri, 25 Dec 2026 13:21:09 +0200
+
+bitperfect-dlna (1.0.4) stable; urgency=medium
+
+  * Add CUE-sheet virtual track support for MPRIS local-file casting:
+    match sibling .cue tracks, seek to the track offset, keep contiguous
+    CUE transitions gapless, and advertise the full image duration so
+    renderer seeks are accepted immediately.
+  * Verify and retry deferred renderer seeks when an initial seek arrives
+    before the renderer is ready.
+  * Respect pauses initiated on the renderer for MPRIS and compatibility
+    streams while still syncing source-player pause/resume.
+  * Restore native tray submenus, add log-file controls, hide unavailable
+    playback controls, and replace icon choices with one bundled hicolor
+    app icon set.
+
+ -- Anton <anton.b1978@gmail.com>  Fri, 25 Dec 2026 10:34:11 +0200
+
+bitperfect-dlna (1.0.3) stable; urgency=medium
+
+  * Clear the renderer's queued NextURI/NextURIMetaData when releasing a
+    manual or gapless cast, so the renderer no longer holds a stale URL to
+    the shut-down local HTTP server.
+
+ -- Anton <anton.b1978@gmail.com>  Thu, 24 Dec 2026 19:29:12 +0200
+
 bitperfect-dlna (1.0.2) stable; urgency=medium
 
   * Use Wayland-safe AppIndicator menus on Wayland to avoid GTK/XApp popup

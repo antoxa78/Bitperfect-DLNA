@@ -87,6 +87,219 @@ def normalize_track_url(raw: str) -> Optional[Tuple[str, object]]:
     return None
 
 
+def _cue_unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1]
+    return value
+
+
+def _cue_time_ms(value: str) -> Optional[int]:
+    match = re.fullmatch(r"(\d+):(\d{1,2}):(\d{1,2})", value.strip())
+    if not match:
+        return None
+    minutes, seconds, frames = (int(group) for group in match.groups())
+    return (minutes * 60 + seconds) * 1000 + round(frames * 1000 / 75)
+
+
+def parse_cue_sheet(text: str) -> List[dict]:
+    """Parse the subset of CUE sheets needed to locate audio tracks.
+
+    Returns tracks in sheet order with ``file``, ``number``, ``title``,
+    ``performer``, ``album`` and ``start_ms`` (from INDEX 01)."""
+    tracks: List[dict] = []
+    album_title = ""
+    album_performer = ""
+    current_file: Optional[str] = None
+    current: Optional[dict] = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        keyword = parts[0].upper()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if keyword == "FILE":
+            match = re.match(r'(?:"([^"]+)"|(\S+))', rest)
+            if match:
+                current_file = match.group(1) or match.group(2)
+                current = None
+        elif keyword == "TRACK":
+            match = re.match(r"(\d+)", rest)
+            if not match:
+                continue
+            current = {
+                "file": current_file,
+                "number": int(match.group(1)),
+                "title": "",
+                "performer": album_performer,
+                "album": album_title,
+                "start_ms": None,
+            }
+            tracks.append(current)
+        elif keyword == "TITLE":
+            value = _cue_unquote(rest)
+            if current is None:
+                album_title = value
+            else:
+                current["title"] = value
+        elif keyword == "PERFORMER":
+            value = _cue_unquote(rest)
+            if current is None:
+                album_performer = value
+            else:
+                current["performer"] = value
+        elif keyword == "INDEX" and current is not None:
+            match = re.match(r"(\d+)\s+(.+)", rest)
+            if not match or int(match.group(1)) != 1:
+                continue
+            start_ms = _cue_time_ms(match.group(2))
+            if start_ms is not None:
+                current["start_ms"] = start_ms
+    for track in tracks:
+        if not track.get("performer"):
+            track["performer"] = album_performer
+        if not track.get("album"):
+            track["album"] = album_title
+    return tracks
+
+
+def _read_cue_sheet(path: Path) -> str:
+    data = path.read_bytes()
+    for encoding in ("utf-8-sig", "cp1251", "latin-1"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _cue_file_matches(cue_file: Optional[str], source: Path) -> bool:
+    if not cue_file:
+        return False
+    reference = cue_file.replace("\\", "/").rsplit("/", 1)[-1]
+    return reference.casefold() == source.name.casefold()
+
+
+def _cue_norm(value: object) -> str:
+    return " ".join(str(value or "").split()).casefold()
+
+
+def find_cue_track(
+    source: Path,
+    metadata: dict,
+    track_number: int = 0,
+    file_duration_ms: int = 0,
+) -> Optional[dict]:
+    """Match an MPRIS local-file track to a sibling CUE sheet track.
+
+    Many MPRIS players expose CUE-sheet tracks as the containing FLAC/image
+    URL while reporting the virtual track's title and duration. Returns the
+    matching CUE segment with ``start_ms``/``end_ms`` so the renderer can be
+    positioned at the track instead of playing the image from byte zero."""
+    try:
+        directory = source.resolve().parent
+        cue_paths = sorted(
+            entry for entry in directory.iterdir()
+            if entry.is_file() and entry.suffix.casefold() == ".cue"
+        )
+    except OSError:
+        return None
+    candidates: List[dict] = []
+    for cue_path in cue_paths:
+        try:
+            tracks = parse_cue_sheet(_read_cue_sheet(cue_path))
+        except Exception:
+            continue
+        file_tracks = [
+            track for track in tracks
+            if _cue_file_matches(track.get("file"), source)
+            and track.get("start_ms") is not None
+        ]
+        if not file_tracks:
+            continue
+        file_tracks.sort(key=lambda track: (track["start_ms"], track.get("number", 0)))
+        for index, track in enumerate(file_tracks):
+            start_ms = int(track["start_ms"])
+            end_ms: Optional[int] = None
+            for following in file_tracks[index + 1:]:
+                following_start = int(following["start_ms"])
+                if following_start > start_ms:
+                    end_ms = following_start
+                    break
+            if end_ms is None and file_duration_ms > start_ms:
+                end_ms = file_duration_ms
+            candidates.append({
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "title": track.get("title") or "",
+                "performer": track.get("performer") or "",
+                "album": track.get("album") or "",
+                "number": track.get("number") or 0,
+                "cue_path": str(cue_path),
+            })
+    if not candidates:
+        return None
+
+    length_ms = int(metadata.get("length_us") or 0) // 1000
+    title = _cue_norm(metadata.get("title"))
+    artist = _cue_norm(metadata.get("artist"))
+    album = _cue_norm(metadata.get("album"))
+    best: Optional[dict] = None
+    best_score = 0
+    for candidate in candidates:
+        start_ms = int(candidate["start_ms"])
+        end_ms = candidate.get("end_ms")
+        if length_ms > 0 and end_ms is None:
+            end_ms = start_ms + length_ms
+            candidate["end_ms"] = end_ms
+        segment_ms = (end_ms - start_ms) if end_ms is not None and end_ms > start_ms else None
+
+        candidate_title = _cue_norm(candidate.get("title"))
+        title_ok = bool(title and candidate_title and title == candidate_title)
+        if title and candidate_title:
+            if not title_ok:
+                continue
+        number_ok = bool(
+            track_number and candidate.get("number") == track_number
+        )
+        duration_ok = False
+        if length_ms > 0 and segment_ms:
+            tolerance = max(1500, int(segment_ms * 0.02))
+            if abs(segment_ms - length_ms) > tolerance:
+                continue
+            duration_ok = True
+        elif length_ms > 0 and not segment_ms:
+            continue
+        else:
+            duration_ok = True
+
+        if not (title_ok or (number_ok and duration_ok)):
+            continue
+        score = 0
+        if title_ok:
+            score += 60
+        if number_ok:
+            score += 25
+        elif track_number and candidate.get("number"):
+            score -= 15
+        if duration_ok and length_ms > 0:
+            score += 50
+        candidate_artist = _cue_norm(candidate.get("performer"))
+        if artist and candidate_artist:
+            if artist == candidate_artist:
+                score += 5
+            else:
+                score -= 10
+        candidate_album = _cue_norm(candidate.get("album"))
+        if album and candidate_album and album == candidate_album:
+            score += 5
+        if score > best_score:
+            best = candidate
+            best_score = score
+    return best
+
+
 def format_seek_target(ms: int) -> str:
     ms = max(0, int(ms))
     return f"{ms // 3_600_000:02d}:{(ms // 60_000) % 60:02d}:{(ms // 1000) % 60:02d}.{ms % 1000:03d}"
@@ -99,7 +312,7 @@ def guess_url_mime(url: str) -> str:
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.5"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -149,19 +362,10 @@ DISCOVERY_TIMEOUTS = (1.0, 1.5, 2.0, 3.0, 5.0)
 DISCOVERY_RETRY_INTERVALS = (2.0, 5.0, 10.0, 30.0, 60.0)
 
 STARTUP_DELAYS = (0.0, 3.0, 5.0, 10.0, 20.0, 30.0)
-TRAY_ICONS = (
-    ("audio-speakers", "Speakers"),
-    ("multimedia-player", "Media player"),
-    ("video-display", "TV / display"),
-    ("audio-x-generic", "Audio"),
-)
-TRAY_ICON_FILES = {
-    "audio-speakers": "bitperfect-dlna-speakers",
-    "multimedia-player": "bitperfect-dlna-player",
-    "video-display": "bitperfect-dlna-tv",
-    "audio-x-generic": "bitperfect-dlna-audio",
-}
+APP_ICON_NAME = "bitperfect-dlna-app"
+APP_ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 ICON_DIR = Path(__file__).resolve().parent / "icons"
+ICON_THEME_DIR = ICON_DIR / "hicolor"
 
 
 # ── Settings ──────────────────────────────────────────────────────────────────
@@ -183,8 +387,8 @@ DEFAULT_SETTINGS = {
     "remembered_renderers": [],
     "notifications": True,
     "restore_default_sink_on_quit": True,
+    "log_file_enabled": True,
     "startup_delay": 0.0,
-    "tray_icon": "audio-speakers",
 }
 
 
@@ -246,6 +450,7 @@ def load_settings() -> dict:
     if settings.get("compat_bitrate") not in COMPAT_BITRATES:
         settings["compat_bitrate"] = "192k"
     settings.pop("mpris_priority", None)
+    settings.pop("tray_icon", None)
     settings["manual_auto_stop"] = bool(settings.get("manual_auto_stop", True))
     # Only an explicit JSON true opts in to overriding renderer volume.
     settings["force_unity_gain"] = settings.get("force_unity_gain") is True
@@ -253,6 +458,7 @@ def load_settings() -> dict:
     settings["restore_default_sink_on_quit"] = bool(
         settings.get("restore_default_sink_on_quit", True)
     )
+    settings["log_file_enabled"] = bool(settings.get("log_file_enabled", True))
     try:
         startup_delay = float(settings.get("startup_delay", 0.0))
     except (TypeError, ValueError):
@@ -260,8 +466,6 @@ def load_settings() -> dict:
     if not (0.0 <= startup_delay <= 120.0):
         startup_delay = 0.0
     settings["startup_delay"] = startup_delay
-    if settings.get("tray_icon") not in {i for i, _ in TRAY_ICONS}:
-        settings["tray_icon"] = "audio-speakers"
     if settings.get("discovery_method") not in {m for m, _ in DISCOVERY_METHODS}:
         settings["discovery_method"] = "ssdp"
     try:
@@ -334,7 +538,7 @@ def set_autostart(enabled: bool) -> bool:
                 f"Name={APP_NAME}",
                 "Comment=Cast bit-perfect audio from this PC to a DLNA renderer",
                 f"Exec={autostart_command()}",
-                "Icon=audio-speakers",
+                "Icon=bitperfect-dlna-app",
                 "Terminal=false",
                 "Categories=AudioVideo;Audio;Player;",
                 "X-GNOME-Autostart-enabled=true",
@@ -825,8 +1029,8 @@ class UiState:
     manual_renderer_url: str = ""
     notifications: bool = True
     restore_default_sink_on_quit: bool = True
+    log_file_enabled: bool = True
     startup_delay: float = 0.0
-    tray_icon: str = "audio-speakers"
 
 
 class Engine:
@@ -867,13 +1071,32 @@ class Engine:
         self.mpris_key: Optional[str] = None
         self.mpris_url: Optional[str] = None
         self.mpris_mime: Optional[str] = None
+        self.mpris_kind: Optional[str] = None
+        self.mpris_source: Optional[str] = None
+        # Virtual CUE-sheet track range (start_ms/end_ms) when an MPRIS
+        # player reports a whole-image URL for an individual CUE track.
+        self.mpris_cue: Optional[dict] = None
+        # Actual media resource duration advertised in DIDL. CUE tracks use
+        # the whole image duration so seek targets past the virtual track end
+        # pass renderer validation.
+        self.mpris_resource_duration_us = 0
         self.mpris_meta_key: Optional[tuple] = None
         self.mpris_server: Optional[direct.FileServer] = None
         self.mpris_seekable = False
         self.mpris_grace_until = 0.0
         self.mpris_pending_seek_us = 0
+        self.mpris_seek_attempts = 0
+        # True when the renderer was paused because the MPRIS source itself
+        # paused; resuming that source may Play the renderer again. Pauses
+        # initiated on the renderer while the source keeps playing stay
+        # paused instead of being auto-resumed.
+        self.mpris_paused_by_source = False
         self.mpris_player_bus: Optional[str] = None
         self.mpris_hist: Optional[dict] = None
+        self.mpris_seen_active = False
+        # Set when playback is stopped on the renderer itself; prevents the
+        # poll loop from immediately re-casting the same still-playing track.
+        self.mpris_suppressed_key: Optional[str] = None
         self._mpris_audio_properties: Dict[str, object] = {}
         self._stream_properties_cache: Dict[str, Dict[str, object]] = {}
 
@@ -884,6 +1107,10 @@ class Engine:
         self.compat_active = False
         self.compat_last_input = 0.0
         self.compat_grace_until = 0.0
+        self.compat_seen_active = False
+        self.compat_inputs_signature: Optional[tuple] = None
+        self.compat_suppressed = False
+        self.compat_suppressed_signature: Optional[tuple] = None
 
         # Manual file cast
         self.manual_pending: Optional[str] = None
@@ -933,6 +1160,7 @@ class Engine:
             if self.settings.get("mode") != mode:
                 self.settings["mode"] = mode
                 save_settings(self.settings)
+                self._clear_stop_suppressions()
                 LOG.info("Mode set to %s", mode)
         self._wake.set()
 
@@ -953,6 +1181,7 @@ class Engine:
                 self.settings["compat_codec"] = codec
                 save_settings(self.settings)
                 self._compat_restart = True
+                self._clear_stop_suppressions()
                 LOG.info("Compatibility codec set to %s", codec)
         self._wake.set()
 
@@ -964,6 +1193,7 @@ class Engine:
                 self.settings["compat_bitrate"] = bitrate
                 save_settings(self.settings)
                 self._compat_restart = True
+                self._clear_stop_suppressions()
                 LOG.info("Compatibility bitrate set to %s", bitrate)
         self._wake.set()
 
@@ -1125,6 +1355,23 @@ class Engine:
                 LOG.info("Restore previous output on quit: %s", enabled)
         self._wake.set()
 
+    def set_log_file_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        changed = False
+        with self._lock:
+            if self.settings.get("log_file_enabled") != enabled:
+                self.settings["log_file_enabled"] = enabled
+                save_settings(self.settings)
+                changed = True
+        if changed:
+            if enabled:
+                set_file_logging(True)
+                LOG.info("Log file enabled")
+            else:
+                LOG.info("Log file disabled")
+                set_file_logging(False)
+        self._wake.set()
+
     def set_startup_delay(self, delay: float) -> None:
         try:
             delay = float(delay)
@@ -1137,16 +1384,6 @@ class Engine:
                 self.settings["startup_delay"] = delay
                 save_settings(self.settings)
                 LOG.info("Startup delay set to %.1fs", delay)
-        self._wake.set()
-
-    def set_tray_icon(self, icon: str) -> None:
-        if icon not in {i for i, _ in TRAY_ICONS}:
-            return
-        with self._lock:
-            if self.settings.get("tray_icon") != icon:
-                self.settings["tray_icon"] = icon
-                save_settings(self.settings)
-                LOG.info("Tray icon set to %s", icon)
         self._wake.set()
 
     def request_manual_files(self, paths: List[str]) -> None:
@@ -1419,6 +1656,27 @@ class Engine:
         uri = html.unescape(uri_match.group(1)) if uri_match else ""
         return state, uri
 
+    def _renderer_external_playback(
+        self, renderer: core.Renderer,
+        state: Optional[str] = None, uri: Optional[str] = None,
+    ) -> bool:
+        """True when the renderer is playing content we did not cast.
+
+        Loading a local file (or another controller's cast) directly on the
+        player changes CurrentURI away from our cast. Yielding instead of
+        restoring keeps the user's local playback from being interrupted."""
+        if state is None or uri is None:
+            state, uri = self._state_and_uri(renderer)
+        if state not in ("PLAYING", "PAUSED_PLAYBACK") or not uri:
+            return False
+        own = {
+            url for url in (self.manual_url, self.mpris_url, self.compat_url)
+            if url
+        }
+        if self.manual_next and self.manual_next.get("url"):
+            own.add(self.manual_next["url"])
+        return uri not in own
+
     def _ensure_volume(self, renderer: core.Renderer) -> None:
         core.apply_renderer_volume_policy(
             renderer, force_unity_gain=self.settings.get("force_unity_gain") is True
@@ -1473,6 +1731,10 @@ class Engine:
             "trackid": str(meta.get("mpris:trackid") or ""),
             "normalized": normalized,
         }
+        try:
+            info["track_number"] = max(0, int(meta.get("xesam:trackNumber") or 0))
+        except (TypeError, ValueError):
+            info["track_number"] = 0
         if normalized is not None:
             kind, source = normalized
             if kind == "url":
@@ -1528,24 +1790,60 @@ class Engine:
         self.mpris_key = None
         self.mpris_url = None
         self.mpris_mime = None
+        self.mpris_kind = None
+        self.mpris_source = None
+        self.mpris_cue = None
+        self.mpris_resource_duration_us = 0
         self.mpris_meta_key = None
         self.mpris_server = None
         self.mpris_seekable = False
         self.mpris_grace_until = 0.0
         self.mpris_pending_seek_us = 0
+        self.mpris_seek_attempts = 0
+        self.mpris_paused_by_source = False
         self.mpris_hist = None
+        self.mpris_seen_active = False
         self._mpris_audio_properties = {}
+
+    def _mpris_seek_target_us(self, position_us: int) -> int:
+        start_ms = int((self.mpris_cue or {}).get("start_ms") or 0)
+        return max(0, int(position_us)) + start_ms * 1000
+
+    def _mpris_needs_seek(self, position_us: int) -> bool:
+        cue_start_ms = int((self.mpris_cue or {}).get("start_ms") or 0)
+        return position_us > 1_000_000 or cue_start_ms > 0
+
+    @staticmethod
+    def _mpris_didl_metadata(metadata: dict, resource_duration_us: int) -> dict:
+        if resource_duration_us <= 0:
+            return metadata
+        result = dict(metadata)
+        result["length_us"] = int(resource_duration_us)
+        return result
 
     def _mpris_start(self, renderer: core.Renderer, info: dict, position_us: int) -> None:
         kind = info["kind"]
         source = info["source"]
         metadata = info["metadata"]
         server: Optional[direct.FileServer] = None
+        file_meta: Optional[dict] = None
+        cue: Optional[dict] = None
+        resource_duration_us = 0
+        resolved_source = str(source)
         if kind == "file":
             path = Path(source)
             if not path.is_file():
                 raise RuntimeError(f"not a file: {path}")
+            resolved_source = str(path.resolve())
             mime = direct.mime_for(path)
+            file_meta = direct.probe_metadata(path)
+            resource_duration_us = max(
+                0, int(file_meta.get("duration_ms") or 0)
+            ) * 1000
+            cue = find_cue_track(
+                path, metadata, int(info.get("track_number") or 0),
+                int(file_meta.get("duration_ms") or 0),
+            )
             server = direct.FileServer(path, mime, 0)
             server.start()
             remote_host = urllib.parse.urlsplit(renderer.location).hostname or "127.0.0.1"
@@ -1554,17 +1852,24 @@ class Engine:
         else:
             url = str(source)
             mime = guess_url_mime(url)
+        cue_start_ms = int((cue or {}).get("start_ms") or 0)
+        seek_target_us = max(0, int(position_us)) + cue_start_ms * 1000
+        needs_seek = (
+            server is not None
+            and (position_us > 1_000_000 or cue_start_ms > 0)
+        )
+        didl_metadata = self._mpris_didl_metadata(metadata, resource_duration_us)
         try:
             self._ensure_volume(renderer)
             self._call(renderer, "SetAVTransportURI", {
                 "InstanceID": "0",
                 "CurrentURI": url,
-                "CurrentURIMetaData": self._didl(url, mime, metadata),
+                "CurrentURIMetaData": self._didl(url, mime, didl_metadata),
             })
             self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
             self.mpris_grace_until = time.monotonic() + 2.5
-            if server is not None and position_us > 1_000_000:
-                self._try_seek(renderer, position_us)
+            if needs_seek:
+                self._try_seek(renderer, seek_target_us)
         except Exception:
             if server is not None:
                 server.shutdown()
@@ -1574,24 +1879,36 @@ class Engine:
         self.mpris_key = info["key"]
         self.mpris_url = url
         self.mpris_mime = mime
+        self.mpris_kind = kind
+        self.mpris_source = resolved_source if kind == "file" else url
+        self.mpris_cue = cue
+        self.mpris_resource_duration_us = resource_duration_us if kind == "file" else 0
         self.mpris_meta_key = (
             metadata.get("title"), metadata.get("artist"),
             metadata.get("album"), metadata.get("length_us"),
         )
         self.mpris_server = server
         self.mpris_seekable = server is not None
-        self.mpris_pending_seek_us = 0
+        self.mpris_pending_seek_us = seek_target_us if needs_seek else 0
+        self.mpris_seek_attempts = 0
+        self.mpris_paused_by_source = False
         self.mpris_player_bus = info["bus"]
+        self.mpris_seen_active = False
         if kind == "file":
-            self._mpris_audio_properties = direct.audio_properties(
-                direct.probe_metadata(Path(source))
-            )
+            self._mpris_audio_properties = direct.audio_properties(file_meta or {})
         else:
             self._mpris_audio_properties = self._url_audio_properties(url)
         if old_server is not None:
             old_server.shutdown()
-        LOG.info("Bit-perfect cast: %s (%s) -> %s",
-                 metadata.get("title") or url, info.get("identity"), url)
+        if cue is not None:
+            LOG.info(
+                "Bit-perfect cast: %s (CUE offset %dms) (%s) -> %s",
+                metadata.get("title") or url, cue["start_ms"],
+                info.get("identity"), url,
+            )
+        else:
+            LOG.info("Bit-perfect cast: %s (%s) -> %s",
+                     metadata.get("title") or url, info.get("identity"), url)
 
     def _url_audio_properties(self, url: str) -> Dict[str, object]:
         cached = self._stream_properties_cache.get(url)
@@ -1612,62 +1929,160 @@ class Engine:
         self._call(renderer, "SetAVTransportURI", {
             "InstanceID": "0",
             "CurrentURI": url,
-            "CurrentURIMetaData": self._didl(url, self.mpris_mime or "audio/mpeg", metadata),
+            "CurrentURIMetaData": self._didl(
+                url, self.mpris_mime or "audio/mpeg",
+                self._mpris_didl_metadata(metadata, self.mpris_resource_duration_us),
+            ),
         })
         self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
         self.mpris_grace_until = time.monotonic() + 2.5
-        if self.mpris_seekable and position_us > 1_000_000:
-            self._try_seek(renderer, position_us)
+        needs_seek = self.mpris_seekable and self._mpris_needs_seek(position_us)
+        if needs_seek:
+            target_us = self._mpris_seek_target_us(position_us)
+            self._try_seek(renderer, target_us)
+            self.mpris_pending_seek_us = target_us
+        else:
+            self.mpris_pending_seek_us = 0
+        self.mpris_seek_attempts = 0
+        self.mpris_paused_by_source = False
 
-    def _mpris_ensure_playing(self, renderer: core.Renderer, info: dict, meta_key: tuple, position_us: int) -> None:
+    def _mpris_verify_pending_seek(self, renderer: core.Renderer, position_us: int) -> None:
+        """Retry/verify the initial seek once the renderer is playing.
+
+        UPnP renderers often ignore a Seek sent immediately after
+        SetAVTransportURI/Play while still TRANSITIONING; the next polled
+        PLAYING state is the first reliable point to seek. Query the
+        renderer position once enough to avoid repeated seeks."""
+        if self.mpris_pending_seek_us <= 0 or not self.mpris_seekable:
+            return
+        expected_us = self._mpris_seek_target_us(position_us)
+        expected_ms = expected_us // 1000
+        current_ms: Optional[int] = None
+        try:
+            position_xml = self._call(renderer, "GetPositionInfo", {"InstanceID": "0"})
+            match = re.search(r"<RelTime>([^<]*)</RelTime>", position_xml)
+            if match:
+                current_ms = self._position_ms(match.group(1))
+        except Exception as exc:
+            LOG.debug("Pending seek position query failed: %s", exc)
+        if current_ms is not None and abs(current_ms - expected_ms) <= 3000:
+            self.mpris_pending_seek_us = 0
+            self.mpris_seek_attempts = 0
+            return
+        if self.mpris_seek_attempts >= 4:
+            LOG.debug(
+                "Pending MPRIS seek not confirmed (renderer=%sms target=%dms)",
+                current_ms, expected_ms,
+            )
+            self.mpris_pending_seek_us = 0
+            self.mpris_seek_attempts = 0
+            return
+        self.mpris_seek_attempts += 1
+        LOG.info(
+            "Applying deferred MPRIS seek: renderer=%sms target=%dms (attempt %d)",
+            current_ms, expected_ms, self.mpris_seek_attempts,
+        )
+        self._try_seek(renderer, expected_us)
+
+    def _mpris_ensure_playing(self, renderer: core.Renderer, info: dict, meta_key: tuple, position_us: int) -> bool:
         metadata = info["metadata"]
+        state, uri = self._state_and_uri(renderer)
+        now = time.monotonic()
+        if self._renderer_external_playback(renderer, state, uri):
+            LOG.info("Renderer switched to external playback; releasing MPRIS cast %s", info.get("key"))
+            self.mpris_suppressed_key = info.get("key") or self.mpris_key
+            self._release_mpris(renderer, stop=False)
+            return True
+        if state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"):
+            self.mpris_seen_active = True
+        if state in ("STOPPED", "NO_MEDIA_PRESENT"):
+            if now < self.mpris_grace_until and not self.mpris_seen_active:
+                return
+            LOG.info("Renderer playback stopped; releasing MPRIS cast %s", info.get("key"))
+            self.mpris_suppressed_key = info.get("key") or self.mpris_key
+            self._release_mpris(renderer, stop=False)
+            return
         if meta_key != self.mpris_meta_key and self.mpris_url is not None:
             try:
                 self._call(renderer, "SetNextAVTransportURI", {
                     "InstanceID": "0",
                     "NextURI": self.mpris_url,
-                    "NextURIMetaData": self._didl(self.mpris_url, self.mpris_mime or "audio/mpeg", metadata),
+                    "NextURIMetaData": self._didl(
+                        self.mpris_url, self.mpris_mime or "audio/mpeg",
+                        self._mpris_didl_metadata(
+                            metadata, self.mpris_resource_duration_us
+                        ),
+                    ),
                 })
                 self.mpris_meta_key = meta_key
             except Exception:
                 pass
-        state, uri = self._state_and_uri(renderer)
-        now = time.monotonic()
         if self.mpris_url is not None and uri != self.mpris_url and state not in ("TRANSITIONING",):
             self._mpris_restore(renderer, metadata, position_us)
             return
-        if state in ("PLAYING", "TRANSITIONING"):
-            return
-        if now < self.mpris_grace_until:
-            return
-        if state in ("PAUSED_PLAYBACK", "STOPPED") and uri == self.mpris_url:
-            if state == "PAUSED_PLAYBACK" or not self.mpris_seekable:
+        if state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"):
+            if state == "PLAYING":
+                self.mpris_paused_by_source = False
+                self._mpris_verify_pending_seek(renderer, position_us)
+            elif state == "PAUSED_PLAYBACK" and self.mpris_paused_by_source:
+                # The source itself was paused and is playing again; resume
+                # the renderer we paused for it. A renderer-initiated pause
+                # leaves this flag false and stays paused.
                 self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
                 self.mpris_grace_until = now + 2.5
-                if self.mpris_seekable and position_us > 1_000_000:
-                    self._try_seek(renderer, position_us)
-                return
-        if state in ("PAUSED_PLAYBACK", "STOPPED", "NO_MEDIA_PRESENT", "UNKNOWN"):
+                self.mpris_paused_by_source = False
+                if self.mpris_seekable and self._mpris_needs_seek(position_us):
+                    target_us = self._mpris_seek_target_us(position_us)
+                    self._try_seek(renderer, target_us)
+                    self.mpris_pending_seek_us = target_us
+                    self.mpris_seek_attempts = 0
+            return
+        if now < self.mpris_grace_until:
+            return False
+        if state == "UNKNOWN":
             self._mpris_restore(renderer, metadata, position_us)
+        return False
 
-    def _mpris_ensure_paused(self, renderer: core.Renderer, info: dict, meta_key: tuple) -> None:
+    def _mpris_ensure_paused(self, renderer: core.Renderer, info: dict, meta_key: tuple) -> bool:
         metadata = info["metadata"]
+        self.mpris_paused_by_source = True
+        state, uri = self._state_and_uri(renderer)
+        now = time.monotonic()
+        if self._renderer_external_playback(renderer, state, uri):
+            LOG.info("Renderer switched to external playback; releasing paused MPRIS cast %s", info.get("key"))
+            self.mpris_suppressed_key = info.get("key") or self.mpris_key
+            self._release_mpris(renderer, stop=False)
+            return True
+        if state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"):
+            self.mpris_seen_active = True
+        if state in ("STOPPED", "NO_MEDIA_PRESENT"):
+            if now < self.mpris_grace_until and not self.mpris_seen_active:
+                return False
+            LOG.info("Renderer playback stopped; releasing paused MPRIS cast %s", info.get("key"))
+            self.mpris_suppressed_key = info.get("key") or self.mpris_key
+            self._release_mpris(renderer, stop=False)
+            return False
         if meta_key != self.mpris_meta_key and self.mpris_url is not None:
             try:
                 self._call(renderer, "SetNextAVTransportURI", {
                     "InstanceID": "0",
                     "NextURI": self.mpris_url,
-                    "NextURIMetaData": self._didl(self.mpris_url, self.mpris_mime or "audio/mpeg", metadata),
+                    "NextURIMetaData": self._didl(
+                        self.mpris_url, self.mpris_mime or "audio/mpeg",
+                        self._mpris_didl_metadata(
+                            metadata, self.mpris_resource_duration_us
+                        ),
+                    ),
                 })
                 self.mpris_meta_key = meta_key
             except Exception:
                 pass
-        state, _uri = self._state_and_uri(renderer)
         if state in ("PLAYING", "TRANSITIONING"):
             try:
                 self._call(renderer, "Pause", {"InstanceID": "0"})
             except Exception:
                 pass
+        return False
 
     def _detect_mpris_seek(self, info: dict) -> Optional[int]:
         if not self.mpris_seekable or info.get("key") != self.mpris_key:
@@ -1691,26 +2106,87 @@ class Engine:
         }
         return pending
 
-    def _handle_mpris(self, renderer: core.Renderer, info: dict, action_state: str) -> None:
+    def _mpris_continue_cue(self, info: dict, meta_key: tuple) -> bool:
+        """Keep the current file playing when the MPRIS player advances to
+        the next contiguous CUE-sheet track in the same image. The renderer
+        already crossed the boundary inside the uninterrupted FLAC stream;
+        only local metadata needs updating. Non-contiguous jumps still go
+        through a fresh cast with an offset seek."""
+        if self.mpris_kind != "file" or self.mpris_cue is None or self.mpris_url is None:
+            return False
+        if info.get("kind") != "file" or not self.mpris_source:
+            return False
+        source = info.get("source")
+        if not source:
+            return False
+        try:
+            path = Path(str(source))
+            if str(path.resolve()) != self.mpris_source:
+                return False
+        except OSError:
+            return False
+        previous_end_ms = self.mpris_cue.get("end_ms")
+        if previous_end_ms is None:
+            return False
+        file_meta = direct.probe_metadata(path)
+        metadata = info.get("metadata") or {}
+        cue = find_cue_track(
+            path, metadata, int(info.get("track_number") or 0),
+            int(file_meta.get("duration_ms") or 0),
+        )
+        if cue is None:
+            return False
+        if abs(int(cue.get("start_ms") or 0) - int(previous_end_ms)) > 1500:
+            return False
+        previous = self.mpris_cue
+        self.mpris_key = info["key"]
+        self.mpris_meta_key = meta_key
+        self.mpris_cue = cue
+        self.mpris_player_bus = info["bus"]
+        self.mpris_pending_seek_us = 0
+        self.mpris_seek_attempts = 0
+        self.mpris_paused_by_source = False
+        self._mpris_audio_properties = direct.audio_properties(file_meta)
+        LOG.info(
+            "Gapless CUE transition: %s -> %s (same file, continuing without seek)",
+            previous.get("title") or "", cue.get("title") or "",
+        )
+        return True
+
+    def _handle_mpris(self, renderer: core.Renderer, info: dict, action_state: str) -> bool:
         if info is None or info.get("normalized") is None:
-            return
+            return False
+        if action_state == "playing" and info.get("key") == self.mpris_suppressed_key:
+            return False
         meta_key = (
             info["metadata"].get("title"), info["metadata"].get("artist"),
             info["metadata"].get("album"), info["metadata"].get("length_us"),
         )
         position_us = info.get("position_us", 0)
         seek_pending = self._detect_mpris_seek(info)
+        external = False
         if action_state == "playing":
             if self.mpris_key != info["key"]:
-                self._mpris_start(renderer, info, position_us)
+                if not self._mpris_continue_cue(info, meta_key):
+                    # A new MPRIS key is an explicit source change (another
+                    # file/track chosen on the PC), so it takes the renderer
+                    # back from local playback. The previous cast already
+                    # yielded when the renderer switched to local content.
+                    self._mpris_start(renderer, info, position_us)
             else:
-                self._mpris_ensure_playing(renderer, info, meta_key, position_us)
+                external = bool(self._mpris_ensure_playing(
+                    renderer, info, meta_key, position_us
+                ))
             self.mpris_player_bus = info["bus"]
         elif action_state == "paused":
             if self.mpris_key == info["key"]:
-                self._mpris_ensure_paused(renderer, info, meta_key)
+                external = bool(self._mpris_ensure_paused(renderer, info, meta_key))
         if seek_pending is not None and self.mpris_key == info["key"]:
-            self._try_seek(renderer, seek_pending)
+            target_us = self._mpris_seek_target_us(seek_pending)
+            self._try_seek(renderer, target_us)
+            self.mpris_pending_seek_us = target_us
+            self.mpris_seek_attempts = 0
+        return external
 
     # ── External manual cast override (dlna_cast_file.py / fooyin Run) ───
 
@@ -1764,6 +2240,7 @@ class Engine:
         self.compat_mime = "audio/flac"
         self.compat_active = False
         self.compat_grace_until = 0.0
+        self.compat_seen_active = False
 
     def _compat_audio_properties(self) -> Dict[str, object]:
         codec = self.settings.get("compat_codec", "flac")
@@ -1812,27 +2289,58 @@ class Engine:
         self.compat_mime = server.mime
         self.compat_active = True
         self.compat_grace_until = time.monotonic() + 2.5
+        self.compat_seen_active = False
+        self.compat_suppressed = False
+        self.compat_suppressed_signature = None
         if old is not None:
             old.shutdown()
         LOG.info("Compatibility stream started (%s %s): %s", codec, bitrate, url)
 
-    def _handle_compat(self, renderer: core.Renderer) -> None:
-        if not self.compat_active or self.compat_server is None:
+    def _handle_compat(self, renderer: core.Renderer) -> bool:
+        if self.compat_suppressed:
+            return False
+        if not self.compat_active:
+            if self._renderer_external_playback(renderer):
+                LOG.info("Renderer playing external source; deferring compatibility stream")
+                self.compat_suppressed = True
+                self.compat_suppressed_signature = self.compat_inputs_signature
+                return True
             self._start_compat(renderer)
-            return
+            return False
         state, uri = self._state_and_uri(renderer)
         now = time.monotonic()
         if self.compat_url is None:
-            return
+            return False
+        if self._renderer_external_playback(renderer, state, uri):
+            LOG.info("Renderer switched to external playback; releasing compatibility stream")
+            self.compat_suppressed = True
+            self.compat_suppressed_signature = self.compat_inputs_signature
+            self._release_compat(renderer, stop=False)
+            return True
+        if state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"):
+            self.compat_seen_active = True
+        if state in ("STOPPED", "NO_MEDIA_PRESENT"):
+            if now < self.compat_grace_until and not self.compat_seen_active:
+                return False
+            LOG.info("Renderer playback stopped; releasing compatibility stream")
+            self.compat_suppressed = True
+            self.compat_suppressed_signature = self.compat_inputs_signature
+            self._release_compat(renderer, stop=False)
+            return False
         if uri != self.compat_url and state not in ("TRANSITIONING",):
             self._compat_restore(renderer)
-            return
+            return False
         if state in ("PLAYING", "TRANSITIONING"):
-            return
+            return False
+        # A pause initiated on the renderer must be respected; restoring or
+        # sending Play here would make the stream start playing again.
+        if state == "PAUSED_PLAYBACK":
+            return False
         if now < self.compat_grace_until:
-            return
-        if state in ("PAUSED_PLAYBACK", "STOPPED", "NO_MEDIA_PRESENT", "UNKNOWN"):
+            return False
+        if state == "UNKNOWN":
             self._compat_restore(renderer)
+        return False
 
     def _compat_restore(self, renderer: core.Renderer) -> None:
         url = self.compat_url
@@ -1863,7 +2371,10 @@ class Engine:
                 self.manual_server.shutdown()
             except Exception:
                 pass
-        self._drop_manual_next()
+        if renderer is not None:
+            self._clear_manual_next(renderer)
+        else:
+            self._drop_manual_next()
         if self.manual_active:
             LOG.info("Released manual cast %s", self.manual_title)
         self.manual_active = False
@@ -2099,9 +2610,47 @@ class Engine:
         self._queue_manual_next(renderer)
         return True
 
-    def _poll_manual(self, renderer: core.Renderer) -> None:
+    @staticmethod
+    def _position_ms(value: str) -> Optional[int]:
+        match = re.fullmatch(r"(\d+):([0-5]\d):([0-5]\d)(?:\.(\d{1,3}))?", value.strip())
+        if not match:
+            return None
+        hours, minutes, seconds, fraction = match.groups()
+        milliseconds = int((fraction or "0").ljust(3, "0"))
+        return (
+            int(hours) * 3_600_000
+            + int(minutes) * 60_000
+            + int(seconds) * 1_000
+            + milliseconds
+        )
+
+    def _manual_finished_naturally(self, renderer: core.Renderer) -> bool:
+        """Only advance a manual queue after the renderer reports end-of-track.
+
+        UPnP reports a user-issued Stop and natural completion with the same
+        STOPPED state. Relative time close to a known duration is the best
+        available distinction; unknown/inconsistent position data is treated
+        as an explicit stop so queued tracks do not unexpectedly restart.
+        """
+        try:
+            position = self._call(renderer, "GetPositionInfo", {"InstanceID": "0"})
+        except Exception as exc:
+            LOG.debug("Could not confirm manual track completion: %s", exc)
+            return False
+        duration_match = re.search(r"<TrackDuration>([^<]*)</TrackDuration>", position)
+        relative_match = re.search(r"<RelTime>([^<]*)</RelTime>", position)
+        if not duration_match or not relative_match:
+            return False
+        duration_ms = self._position_ms(duration_match.group(1))
+        relative_ms = self._position_ms(relative_match.group(1))
+        if not duration_ms or relative_ms is None:
+            return False
+        tolerance_ms = max(2500, duration_ms // 50)
+        return relative_ms >= duration_ms - tolerance_ms
+
+    def _poll_manual(self, renderer: core.Renderer) -> bool:
         if not self.manual_active:
-            return
+            return False
         with self._lock:
             pause_toggle = self._manual_pause_toggle
             self._manual_pause_toggle = False
@@ -2143,6 +2692,15 @@ class Engine:
                 self.manual_paused = False
             return
         state, uri = self._state_and_uri(renderer)
+        if (self.manual_url is not None
+                and state in ("PLAYING", "PAUSED_PLAYBACK") and uri
+                and uri != self.manual_url
+                and not (self.manual_next is not None and uri == self.manual_next.get("url"))):
+            LOG.info("Renderer switched to external playback; releasing manual cast")
+            self._release_manual(None, stop=False)
+            self.manual_queue = []
+            self.manual_history = []
+            return True
         if (
             self.manual_next is not None
             and uri == self.manual_next["url"]
@@ -2175,7 +2733,7 @@ class Engine:
         elif state in ("STOPPED", "NO_MEDIA_PRESENT"):
             if self.manual_seen_active:
                 if self.settings.get("manual_auto_stop", True):
-                    if self.manual_queue:
+                    if self.manual_queue and self._manual_finished_naturally(renderer):
                         next_path = self.manual_queue.pop(0)
                         if self.manual_source:
                             self.manual_history.append(self.manual_source)
@@ -2183,6 +2741,10 @@ class Engine:
                         self._release_manual(renderer, stop=False)
                         self._start_manual(renderer, next_path)
                     else:
+                        if self.manual_queue:
+                            LOG.info("Manual cast stopped before track end; clearing queued tracks")
+                            self.manual_queue = []
+                            self.manual_history = []
                         self._release_manual(renderer, stop=False)
                 return
             if time.monotonic() > self.manual_deadline:
@@ -2272,8 +2834,8 @@ class Engine:
             restore_default_sink_on_quit=bool(
                 self.settings.get("restore_default_sink_on_quit", True)
             ),
+            log_file_enabled=bool(self.settings.get("log_file_enabled", True)),
             startup_delay=float(self.settings.get("startup_delay", 0.0)),
-            tray_icon=str(self.settings.get("tray_icon") or "audio-speakers"),
         )
         if state != self._last_state:
             self._last_state = state
@@ -2292,6 +2854,12 @@ class Engine:
         except Exception:
             LOG.debug("Notification callback failed", exc_info=True)
 
+    def _clear_stop_suppressions(self) -> None:
+        self.mpris_suppressed_key = None
+        self.compat_suppressed = False
+        self.compat_suppressed_signature = None
+        self.compat_inputs_signature = None
+
     def _abort_casts(self) -> None:
         # Renderer communication failed: clean local resources without SOAP.
         self.manual_pending = None
@@ -2300,6 +2868,7 @@ class Engine:
         self._release_manual(None, stop=False)
         self._release_mpris(None, stop=False)
         self._release_compat(None, stop=False)
+        self._clear_stop_suppressions()
 
     def _tick(self) -> None:
         sink_indices = self.pulse.ensure_sinks()
@@ -2330,7 +2899,7 @@ class Engine:
         if pending_location is not None:
             match = next((r for r in self.renderers if r.location == pending_location), None)
             if match is not None and self.renderer is not None and self.renderer.location == pending_location:
-                pass
+                self._clear_stop_suppressions()
             else:
                 self._abort_casts()
                 self.renderer = match
@@ -2429,13 +2998,18 @@ class Engine:
                 return
 
         if self.manual_active:
+            external = False
             try:
-                self._poll_manual(renderer)
+                external = self._poll_manual(renderer) is True
             except Exception as exc:
                 self._handle_renderer_error(exc)
                 self._publish()
                 return
             self._renderer_failure_since = None
+            if external:
+                self._set_ui("Playing on renderer")
+                self._publish()
+                return
             if self.manual_active:
                 detail = self.manual_title
                 if self.manual_queue:
@@ -2469,16 +3043,45 @@ class Engine:
         selected = None
         mstate = None
         if allow_mpris:
-            selected, mstate = self._select_mpris(infos)
+            suppressed_is_playing = (
+                self.mpris_suppressed_key is not None
+                and any(
+                    info.get("key") == self.mpris_suppressed_key
+                    and info.get("status") == "Playing"
+                    for info in infos
+                )
+            )
+            if self.mpris_suppressed_key is not None and not suppressed_is_playing:
+                self.mpris_suppressed_key = None
+            candidates = [
+                info for info in infos
+                if info.get("key") != self.mpris_suppressed_key
+            ]
+            selected, mstate = self._select_mpris(candidates)
 
         compat_now = False
         if allow_compat:
             ignore = mpris_names if mode != "system" else set()
             compat_inputs = self.pulse.compat_inputs(ignore, sink_indices, sink_inputs)
+            compat_signature = tuple(sorted(
+                (inp.get("id"), inp.get("app", ""), inp.get("media", ""))
+                for inp in compat_inputs
+            ))
+            self.compat_inputs_signature = compat_signature
+            if self.compat_suppressed:
+                if not compat_inputs:
+                    self.compat_suppressed = False
+                    self.compat_suppressed_signature = None
+                elif self.compat_suppressed_signature is None:
+                    self.compat_suppressed_signature = compat_signature
+                elif compat_signature != self.compat_suppressed_signature:
+                    self.compat_suppressed = False
+                    self.compat_suppressed_signature = None
             if compat_inputs:
                 self.compat_last_input = time.monotonic()
-                compat_now = True
-            elif self.compat_active and time.monotonic() - self.compat_last_input < 2.0:
+                compat_now = not self.compat_suppressed
+            elif not self.compat_suppressed and self.compat_active \
+                    and time.monotonic() - self.compat_last_input < 2.0:
                 compat_now = True
 
         if mode == "auto":
@@ -2507,8 +3110,9 @@ class Engine:
             if action in ("mpris_playing", "mpris_paused"):
                 if self.compat_active:
                     self._release_compat(renderer, stop=False)
+                external = False
                 if selected is not None:
-                    self._handle_mpris(renderer, selected, mstate or "")
+                    external = self._handle_mpris(renderer, selected, mstate or "") is True
                     metadata = selected["metadata"]
                     title = metadata.get("title") or ""
                     artist = metadata.get("artist") or ""
@@ -2518,7 +3122,12 @@ class Engine:
                         detail = f"{title} — {artist}"
                     elif not detail:
                         detail = selected.get("suffix", "")
-                    if action == "mpris_paused":
+                    if external:
+                        self._set_ui("Playing on renderer")
+                    elif (action == "mpris_playing"
+                            and selected.get("key") == self.mpris_suppressed_key):
+                        self._set_ui("Idle")
+                    elif action == "mpris_paused":
                         self._set_ui(f"Bit-perfect paused — {label}", detail)
                     else:
                         self._set_ui(f"Bit-perfect — {label}", detail)
@@ -2527,8 +3136,13 @@ class Engine:
             elif action == "system":
                 if self.mpris_key is not None:
                     self._release_mpris(renderer, stop=False)
-                self._handle_compat(renderer)
-                self._set_ui("System audio (compatibility)", "not bit-perfect")
+                external = self._handle_compat(renderer) is True
+                if external:
+                    self._set_ui("Playing on renderer")
+                elif self.compat_suppressed:
+                    self._set_ui("Idle")
+                else:
+                    self._set_ui("System audio (compatibility)", "not bit-perfect")
             else:
                 if self.compat_active:
                     self._release_compat(renderer, stop=True)
@@ -2593,17 +3207,27 @@ class Engine:
 
 # ── GTK tray UI ───────────────────────────────────────────────────────────────
 
+def _app_icon_file(pixels: int = max(APP_ICON_SIZES)) -> Path:
+    return (
+        ICON_THEME_DIR
+        / f"{pixels}x{pixels}"
+        / "apps"
+        / f"{APP_ICON_NAME}.png"
+    )
+
+
 def install_user_icons() -> None:
-    """Install bundled tray icons into the user hicolor theme for hosts that
+    """Install the bundled app icon into the user hicolor theme for hosts that
     resolve icons by name (XApp/Cinnamon)."""
     data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))
-    apps_dir = data_home / "icons" / "hicolor" / "scalable" / "apps"
+    hicolor_dir = data_home / "icons" / "hicolor"
     changed = False
-    for name in TRAY_ICON_FILES.values():
-        src = ICON_DIR / f"{name}.svg"
+    for pixels in APP_ICON_SIZES:
+        src = _app_icon_file(pixels)
         if not src.is_file():
             continue
-        dst = apps_dir / f"{name}.svg"
+        apps_dir = hicolor_dir / f"{pixels}x{pixels}" / "apps"
+        dst = apps_dir / src.name
         try:
             content = src.read_bytes()
             if not dst.exists() or dst.read_bytes() != content:
@@ -2612,10 +3236,17 @@ def install_user_icons() -> None:
                 changed = True
         except Exception:
             pass
+    stale_svg = hicolor_dir / "scalable" / "apps" / f"{APP_ICON_NAME}.svg"
+    if stale_svg.exists():
+        try:
+            stale_svg.unlink()
+            changed = True
+        except Exception:
+            pass
     if changed and shutil.which("gtk-update-icon-cache"):
         try:
             subprocess.run(
-                ["gtk-update-icon-cache", "-f", "-t", str(data_home / "icons" / "hicolor")],
+                ["gtk-update-icon-cache", "-f", "-t", str(hicolor_dir)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -2623,27 +3254,15 @@ def install_user_icons() -> None:
             pass
 
 
-def _tray_icon_name(icon_id: str) -> str:
-    custom = TRAY_ICON_FILES.get(icon_id, icon_id)
+def _load_tray_pixbuf():
+    for pixels in (64, 48, 32, max(APP_ICON_SIZES)):
+        path = _app_icon_file(pixels)
+        try:
+            return GdkPixbuf.Pixbuf.new_from_file_at_size(str(path), 24, 24)
+        except Exception:
+            continue
     try:
-        theme = Gtk.IconTheme.get_default()
-        theme.rescan_if_needed()
-        if theme.has_icon(custom):
-            return custom
-    except Exception:
-        pass
-    return icon_id
-
-
-def _load_tray_pixbuf(icon_id: str):
-    icon_name = TRAY_ICON_FILES.get(icon_id, icon_id)
-    path = ICON_DIR / f"{icon_name}.svg"
-    try:
-        return GdkPixbuf.Pixbuf.new_from_file_at_size(str(path), 24, 24)
-    except Exception:
-        pass
-    try:
-        return Gtk.IconTheme.get_default().load_icon(icon_id, 24, 0)
+        return Gtk.IconTheme.get_default().load_icon(APP_ICON_NAME, 24, 0)
     except Exception:
         return None
 
@@ -2653,24 +3272,125 @@ def _is_wayland_display() -> bool:
     return display is not None and display.__gtype__.name == "GdkWaylandDisplay"
 
 
-def _icon_menu_item(label: str, icon_name: str) -> Gtk.ImageMenuItem:
+_MENU_ICON_PROVIDER = None
+
+
+_WAYLAND_MENU_GLYPHS = {
+    "preferences-system": "⚙",
+    "video-display": "▣",
+    "edit-find": "⌕",
+    "dialog-information": "ⓘ",
+    "audio-x-generic": "♫",
+    "audio-card": "◉",
+    "emblem-system": "⚙",
+    "network-wired": "↔",
+    "preferences-system-time": "◷",
+    "view-refresh": "↻",
+    "insert-link": "↗",
+    "list-add": "+",
+    "edit-clear": "×",
+    "preferences-desktop-notification": "♧",
+    "system-run": "▶",
+    "folder-open": "▱",
+    "media-playback-pause": "Ⅱ",
+    "media-playback-start": "▶",
+    "media-skip-backward": "◂",
+    "media-skip-forward": "▸",
+    "media-playback-stop": "■",
+    "text-x-generic": "▤",
+    "help-about": "ⓘ",
+    "application-exit": "⇥",
+    "image-x-generic": "▧",
+}
+
+
+def _set_menu_item_label(item, text: str, icon_name: Optional[str] = None) -> None:
+    """Set a menu label while preserving its AppIndicator-safe text icon."""
+    if getattr(item, "_bitperfect_text_icon", False):
+        if icon_name is not None:
+            item._bitperfect_icon_prefix = _WAYLAND_MENU_GLYPHS.get(icon_name, "•")
+        prefix = item._bitperfect_icon_prefix
+        item._bitperfect_base_label = text
+        # AppIndicator exports a single label for Wayland menus. Keep the
+        # symbol in a distinct visual column by giving it a full-em gap.
+        item.set_label(f"{prefix}\u2003{text}")
+    else:
+        item.set_label(text)
+
+
+def _menu_icon_image(icon_name: str) -> Gtk.Image:
+    """Create a theme-aware, high-contrast menu icon.
+
+    Colored icons from some icon themes are too dark for dark GTK menus.
+    Prefer symbolic variants and tint them explicitly so the GTK and
+    AppIndicator menu backends render them with consistent contrast.
+    """
+    global _MENU_ICON_PROVIDER
+    theme = Gtk.IconTheme.get_default()
+    symbolic_name = icon_name
+    if not symbolic_name.endswith("-symbolic"):
+        candidate = f"{symbolic_name}-symbolic"
+        try:
+            if theme is not None and theme.has_icon(candidate):
+                symbolic_name = candidate
+        except Exception:
+            pass
+    image = Gtk.Image.new_from_icon_name(symbolic_name, Gtk.IconSize.MENU)
+    if symbolic_name.endswith("-symbolic"):
+        if _MENU_ICON_PROVIDER is None:
+            _MENU_ICON_PROVIDER = Gtk.CssProvider()
+            _MENU_ICON_PROVIDER.load_from_data(
+                b"image.bitperfect-menu-icon { color: #eaf6ff; }"
+            )
+        context = image.get_style_context()
+        context.add_class("bitperfect-menu-icon")
+        context.add_provider(
+            _MENU_ICON_PROVIDER, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+    return image
+
+
+def _set_menu_submenu(item, menu: Gtk.Menu) -> None:
+    item.set_submenu(menu)
+
+
+def _get_menu_submenu(item):
+    return item.get_submenu()
+
+
+def _icon_menu_item(label: str, icon_name: str) -> Gtk.MenuItem:
+    if _is_wayland_display():
+        # Ayatana's DBusMenu bridge can place Gtk.ImageMenuItem pixmaps over
+        # the text column in Cinnamon. A single text label avoids the broken
+        # two-column export while keeping a clear icon-like marker.
+        item = Gtk.MenuItem()
+        item._bitperfect_text_icon = True
+        item._bitperfect_icon_prefix = _WAYLAND_MENU_GLYPHS.get(icon_name, "•")
+        _set_menu_item_label(item, label)
+        return item
     item = Gtk.ImageMenuItem(label=label)
-    item.set_image(Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU))
+    item.set_image(_menu_icon_image(icon_name))
     item.set_always_show_image(True)
     return item
 
 
 def _icon_check_item(label: str, icon_name: Optional[str] = None) -> Gtk.CheckMenuItem:
+    if icon_name and _is_wayland_display():
+        item = Gtk.CheckMenuItem()
+        item._bitperfect_text_icon = True
+        item._bitperfect_icon_prefix = _WAYLAND_MENU_GLYPHS.get(icon_name, "•")
+        _set_menu_item_label(item, label)
+        return item
     item = Gtk.CheckMenuItem()
     box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
     if icon_name:
-        box.pack_start(Gtk.Image.new_from_icon_name(icon_name, Gtk.IconSize.MENU), False, False, 0)
+        box.pack_start(_menu_icon_image(icon_name), False, False, 0)
     box.pack_start(Gtk.Label(label=label), False, False, 0)
     item.add(box)
     return item
 
 
-def _configure_menu_label(item, chars: int = 38, fixed: bool = False, emphasis: bool = False) -> None:
+def _configure_menu_label(item, chars: int = 36, fixed: bool = False, emphasis: bool = False) -> None:
     label = item.get_child()
     if isinstance(label, Gtk.Label):
         label.set_single_line_mode(True)
@@ -2684,11 +3404,23 @@ def _configure_menu_label(item, chars: int = 38, fixed: bool = False, emphasis: 
             label.set_attributes(attributes)
 
 
-def _set_menu_text(item, text: str, tooltip: Optional[str] = None) -> None:
-    # Metadata/device names may contain newlines; keep menu geometry stable.
-    label = " ".join(text.split())
-    if item.get_label() != label:
-        item.set_label(label)
+def _set_menu_text(
+    item, text: str, tooltip: Optional[str] = None, max_chars: int = 36
+) -> None:
+    # AppIndicator's Wayland menu renderer may clip long labels instead of
+    # honoring Gtk.Label ellipsizing. Keep a readable prefix and the full text
+    # in the tooltip; also normalize newlines so rows stay one line tall.
+    full_label = " ".join(text.split())
+    label = full_label
+    prefix = getattr(item, "_bitperfect_icon_prefix", "")
+    available_chars = max(1, max_chars - len(prefix) - (1 if prefix else 0))
+    if len(label) > available_chars:
+        label = label[:available_chars - 1].rstrip() + "…"
+    if getattr(item, "_bitperfect_base_label", None) != label or not prefix:
+        if not prefix and item.get_label() == label:
+            pass
+        else:
+            _set_menu_item_label(item, label)
     tooltip = text if tooltip is None else tooltip
     if item.get_tooltip_text() != tooltip:
         item.set_tooltip_text(tooltip)
@@ -2703,14 +3435,14 @@ class TrayApp:
         self._state_lock = threading.Lock()
         self._pending_state: Optional[UiState] = None
         self._state_update_id = 0
+        self._pending_control_visibility: Optional[Tuple[bool, bool, bool, bool]] = None
         self._tooltip = ""
-        self._tray_icon = "audio-speakers"
         self._pause_icon = "media-playback-pause"
         self._wayland_backend = _is_wayland_display()
 
         self.indicator = AyatanaAppIndicator3.Indicator.new(
             APP_ID,
-            TRAY_ICON_FILES["audio-speakers"],
+            APP_ICON_NAME,
             AyatanaAppIndicator3.IndicatorCategory.APPLICATION_STATUS,
         )
         try:
@@ -2727,7 +3459,7 @@ class TrayApp:
         self.renderer_menu = Gtk.Menu()
         self.renderer_item = _icon_menu_item("Renderer", "video-display")
         _configure_menu_label(self.renderer_item)
-        self.renderer_item.set_submenu(self.renderer_menu)
+        _set_menu_submenu(self.renderer_item, self.renderer_menu)
         self._renderer_entries: Tuple[Tuple[str, str], ...] = ()
         self._renderer_searching = True
         self._renderer_no_selection: Optional[Gtk.RadioMenuItem] = None
@@ -2762,7 +3494,7 @@ class TrayApp:
             mode_menu.append(item)
             self.mode_items[mode_id] = item
         self.mode_menu_item = _icon_menu_item("Mode", "emblem-system")
-        self.mode_menu_item.set_submenu(mode_menu)
+        _set_menu_submenu(self.mode_menu_item, mode_menu)
 
         compat_menu = Gtk.Menu()
         self.compat_codec_items: Dict[str, Gtk.RadioMenuItem] = {}
@@ -2790,7 +3522,7 @@ class TrayApp:
             compat_menu.append(item)
             self.compat_bitrate_items[bitrate] = item
         self.compat_menu_item = _icon_menu_item("Compatibility stream", "audio-x-generic")
-        self.compat_menu_item.set_submenu(compat_menu)
+        _set_menu_submenu(self.compat_menu_item, compat_menu)
 
         discovery_menu = Gtk.Menu()
 
@@ -2807,7 +3539,7 @@ class TrayApp:
             method_menu.append(item)
             self.discovery_method_items[method_id] = item
         method_item = _icon_menu_item("Discovery method", "network-wired")
-        method_item.set_submenu(method_menu)
+        _set_menu_submenu(method_item, method_menu)
         discovery_menu.append(method_item)
 
         timeout_menu = Gtk.Menu()
@@ -2824,7 +3556,7 @@ class TrayApp:
             timeout_menu.append(item)
             self.discovery_timeout_items[value] = item
         timeout_item = _icon_menu_item("Scan timeout", "preferences-system-time")
-        timeout_item.set_submenu(timeout_menu)
+        _set_menu_submenu(timeout_item, timeout_menu)
         discovery_menu.append(timeout_item)
 
         retry_menu = Gtk.Menu()
@@ -2841,7 +3573,7 @@ class TrayApp:
             retry_menu.append(item)
             self.discovery_retry_items[value] = item
         retry_item = _icon_menu_item("Retry interval", "view-refresh")
-        retry_item.set_submenu(retry_menu)
+        _set_menu_submenu(retry_item, retry_menu)
         discovery_menu.append(retry_item)
 
         discovery_menu.append(Gtk.SeparatorMenuItem())
@@ -2855,7 +3587,7 @@ class TrayApp:
         self.clear_remembered_item.connect("activate", self._on_clear_remembered)
         discovery_menu.append(self.clear_remembered_item)
         self.discovery_menu_item = _icon_menu_item("Discovery", "edit-find")
-        self.discovery_menu_item.set_submenu(discovery_menu)
+        _set_menu_submenu(self.discovery_menu_item, discovery_menu)
 
         system_menu = Gtk.Menu()
         self.notifications_item = _icon_check_item("Desktop notifications", "preferences-desktop-notification")
@@ -2880,27 +3612,11 @@ class TrayApp:
             delay_menu.append(item)
             self.startup_delay_items[value] = item
         delay_item = _icon_menu_item("Startup delay", "preferences-system-time")
-        delay_item.set_submenu(delay_menu)
+        _set_menu_submenu(delay_item, delay_menu)
         system_menu.append(delay_item)
 
-        icon_menu = Gtk.Menu()
-        self.tray_icon_items: Dict[str, Gtk.RadioMenuItem] = {}
-        group = None
-        for icon_id, label in TRAY_ICONS:
-            if group is None:
-                item = Gtk.RadioMenuItem(label=label)
-                group = item
-            else:
-                item = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
-            item.connect("toggled", self._on_tray_icon_toggled, icon_id)
-            icon_menu.append(item)
-            self.tray_icon_items[icon_id] = item
-        icon_item = _icon_menu_item("Tray icon", "image-x-generic")
-        icon_item.set_submenu(icon_menu)
-        system_menu.append(icon_item)
-
         self.system_menu_item = _icon_menu_item("System integration", "preferences-system")
-        self.system_menu_item.set_submenu(system_menu)
+        _set_menu_submenu(self.system_menu_item, system_menu)
 
         self.default_item = _icon_check_item("Use as system default output", "audio-card")
         self.default_item.connect("toggled", self._on_default_toggled)
@@ -2908,6 +3624,13 @@ class TrayApp:
         self.autostart_item = _icon_check_item("Start automatically on login", "system-run")
         self.autostart_item.set_active(autostart_enabled())
         self.autostart_item.connect("toggled", self._on_autostart_toggled)
+
+        initial_log_file = bool(self.engine.settings.get("log_file_enabled", True))
+        self.log_file_item = _icon_check_item("Enable log file", "text-x-generic")
+        self.log_file_item.set_active(initial_log_file)
+        self.log_file_item.connect("toggled", self._on_log_file_toggled)
+        self.clear_log_item = _icon_menu_item("Clear log file", "edit-clear")
+        self.clear_log_item.connect("activate", self._on_clear_log)
 
         self.manual_auto_item = _icon_check_item("Auto-stop manual cast")
         self.manual_auto_item.connect("toggled", self._on_manual_auto_toggled)
@@ -2956,7 +3679,7 @@ class TrayApp:
         cast_menu.append(Gtk.SeparatorMenuItem())
         cast_menu.append(self.manual_auto_item)
         self.cast_menu_item = _icon_menu_item("Cast", "audio-x-generic")
-        self.cast_menu_item.set_submenu(cast_menu)
+        _set_menu_submenu(self.cast_menu_item, cast_menu)
 
         self.force_unity_item = _icon_check_item("Force 100% renderer volume (bit-perfect)")
         self.force_unity_item.set_tooltip_text(
@@ -2974,19 +3697,24 @@ class TrayApp:
         settings_menu.append(Gtk.SeparatorMenuItem())
         settings_menu.append(self.default_item)
         settings_menu.append(self.autostart_item)
+        settings_menu.append(Gtk.SeparatorMenuItem())
+        settings_menu.append(self.log_file_item)
+        settings_menu.append(self.clear_log_item)
         self.settings_menu_item = _icon_menu_item("Settings", "preferences-system")
-        self.settings_menu_item.set_submenu(settings_menu)
+        _set_menu_submenu(self.settings_menu_item, settings_menu)
 
         # Full menu: now playing, controls, then grouped application actions.
         self.menu.append(self.detail_item)
         self.menu.append(self.properties_item)
         self.menu.append(self.status_item)
-        self.menu.append(Gtk.SeparatorMenuItem())
+        self.controls_separator = Gtk.SeparatorMenuItem()
+        self.menu.append(self.controls_separator)
         self.menu.append(self.pause_item)
         self.menu.append(self.prev_item)
         self.menu.append(self.next_item)
         self.menu.append(self.stop_item)
-        self.menu.append(Gtk.SeparatorMenuItem())
+        self.post_controls_separator = Gtk.SeparatorMenuItem()
+        self.menu.append(self.post_controls_separator)
         self.menu.append(self.renderer_item)
         self.menu.append(self.cast_menu_item)
         self.menu.append(self.settings_menu_item)
@@ -3014,7 +3742,8 @@ class TrayApp:
         self.control_menu.append(self.compact_detail_item)
         self.control_menu.append(self.compact_properties_item)
         self.control_menu.append(self.compact_status_item)
-        self.control_menu.append(Gtk.SeparatorMenuItem())
+        self.compact_controls_separator = Gtk.SeparatorMenuItem()
+        self.control_menu.append(self.compact_controls_separator)
         self.compact_pause_item = _icon_menu_item("Pause", "media-playback-pause")
         self.compact_pause_item.set_sensitive(False)
         self.compact_pause_item.connect("activate", self._on_toggle_pause)
@@ -3036,6 +3765,23 @@ class TrayApp:
         self._prev_items = [self.prev_item, self.compact_prev_item]
         self._next_items = [self.next_item, self.compact_next_item]
         self._stop_items = [self.stop_item, self.compact_stop_item]
+        for item in (
+            *self._pause_items, *self._prev_items, *self._next_items, *self._stop_items,
+        ):
+            # AppIndicator/GTK may call show_all() again when attaching the
+            # menu. These rows are state-managed and must not reappear just
+            # because the menu backend initializes or remaps the menu.
+            item.set_no_show_all(True)
+            item.hide()
+            item.set_sensitive(False)
+        for separator in (
+            self.controls_separator, self.post_controls_separator,
+            self.compact_controls_separator,
+        ):
+            separator.set_no_show_all(True)
+            separator.hide()
+        self.menu.connect("deactivate", self._on_playback_menu_deactivate)
+        self.control_menu.connect("deactivate", self._on_playback_menu_deactivate)
 
         # Prefer XApp.StatusIcon (Cinnamon/MATE/XApp hosts): it supports
         # separate primary (left) and secondary (right) menus.
@@ -3044,7 +3790,7 @@ class TrayApp:
         if XApp is not None and not self._wayland_backend:
             try:
                 self.xapp_icon = XApp.StatusIcon.new_with_name(APP_ID)
-                self.xapp_icon.set_icon_name(_tray_icon_name("audio-speakers"))
+                self.xapp_icon.set_icon_name(APP_ICON_NAME)
                 self.xapp_icon.set_tooltip_text(APP_NAME)
                 self.xapp_icon.set_primary_menu(self.control_menu)
                 self.xapp_icon.set_secondary_menu(self.menu)
@@ -3082,11 +3828,11 @@ class TrayApp:
             # left click can open the compact controls while right click opens
             # the full menu. Otherwise fall back to AppIndicator.
             self.status_icon = Gtk.StatusIcon()
-            pixbuf = _load_tray_pixbuf("audio-speakers")
+            pixbuf = _load_tray_pixbuf()
             if pixbuf is not None:
                 self.status_icon.set_from_pixbuf(pixbuf)
             else:
-                self.status_icon.set_from_icon_name("audio-speakers")
+                self.status_icon.set_from_icon_name(APP_ICON_NAME)
             self.status_icon.set_tooltip_text(APP_NAME)
             self.status_icon.connect("activate", self._on_status_activate)
             self.status_icon.connect("popup-menu", self._on_status_popup_menu)
@@ -3138,7 +3884,7 @@ class TrayApp:
         for child in menu.get_children():
             if not isinstance(child, Gtk.MenuItem):
                 continue
-            submenu = child.get_submenu()
+            submenu = _get_menu_submenu(child)
             if submenu is None:
                 continue
             TrayApp._close_submenus(submenu)
@@ -3229,15 +3975,62 @@ class TrayApp:
     def _show_notification(self, title: str, body: str) -> bool:
         if self._quitting:
             return False
-        icon = self._state.tray_icon if self._state is not None else "audio-speakers"
         try:
             subprocess.Popen(
-                ["notify-send", "-a", APP_NAME, "-i", icon, title, body],
+                ["notify-send", "-a", APP_NAME, "-i", APP_ICON_NAME, title, body],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
         except Exception as exc:
             LOG.debug("Could not show notification: %s", exc)
+        return False
+
+    def _apply_control_visibility(
+        self, visibility: Tuple[bool, bool, bool, bool]
+    ) -> None:
+        pause, previous, next_track, stop = visibility
+        for items, visible in (
+            (self._pause_items, pause),
+            (self._prev_items, previous),
+            (self._next_items, next_track),
+            (self._stop_items, stop),
+        ):
+            for item in items:
+                if item.get_visible() != visible:
+                    item.set_visible(visible)
+                if item.get_sensitive() != visible:
+                    item.set_sensitive(visible)
+        any_controls = any(visibility)
+        for separator in (
+            self.controls_separator, self.post_controls_separator,
+            self.compact_controls_separator,
+        ):
+            if separator.get_visible() != any_controls:
+                separator.set_visible(any_controls)
+
+    def _set_control_visibility(self, state: UiState) -> None:
+        visibility = (
+            state.manual_playing,
+            state.manual_playing and state.manual_has_prev,
+            state.manual_playing and state.manual_has_next,
+            state.manual_active,
+        )
+        if self.menu.get_mapped() or self.control_menu.get_mapped():
+            self._pending_control_visibility = visibility
+            return
+        self._pending_control_visibility = None
+        self._apply_control_visibility(visibility)
+
+    def _on_playback_menu_deactivate(self, *_args) -> None:
+        GLib.idle_add(self._flush_control_visibility)
+
+    def _flush_control_visibility(self) -> bool:
+        if self.menu.get_mapped() or self.control_menu.get_mapped():
+            return False
+        visibility = self._pending_control_visibility
+        if visibility is not None:
+            self._pending_control_visibility = None
+            self._apply_control_visibility(visibility)
         return False
 
     def _apply_state(self, state: UiState) -> bool:
@@ -3256,7 +4049,7 @@ class TrayApp:
             if state.manual_playing and state.manual_paused:
                 status = "Paused · Direct playback"
             for item in (self.status_item, self.compact_status_item):
-                _set_menu_text(item, status)
+                _set_menu_text(item, status, max_chars=36)
             for item in (self.detail_item, self.compact_detail_item):
                 _set_menu_text(item, state.detail or "No audio playing")
             properties = state.audio_properties or (
@@ -3266,36 +4059,31 @@ class TrayApp:
                 _set_menu_text(item, properties)
             if changed("manual_paused"):
                 for item in self._pause_items:
-                    item.set_label("Resume" if state.manual_paused else "Pause")
+                    _set_menu_item_label(
+                        item,
+                        "Resume" if state.manual_paused else "Pause",
+                        "media-playback-start" if state.manual_paused else "media-playback-pause",
+                    )
             pause_icon = "media-playback-start" if state.manual_paused else "media-playback-pause"
             if pause_icon != self._pause_icon:
                 self._pause_icon = pause_icon
-                for item in self._pause_items:
-                    item.set_image(
-                        Gtk.Image.new_from_icon_name(pause_icon, Gtk.IconSize.MENU)
-                    )
-            for items, enabled in (
-                (self._pause_items, state.manual_playing),
-                (self._prev_items, state.manual_playing and state.manual_has_prev),
-                (self._next_items, state.manual_playing and state.manual_has_next),
-                (self._stop_items, state.manual_active),
-            ):
-                for item in items:
-                    if item.get_sensitive() != enabled:
-                        item.set_sensitive(enabled)
+                if not self._wayland_backend:
+                    for item in self._pause_items:
+                        item.set_image(_menu_icon_image(pause_icon))
+            self._set_control_visibility(state)
             for field, item in (
                 ("use_default_sink", self.default_item),
                 ("manual_auto_stop", self.manual_auto_item),
                 ("force_unity_gain", self.force_unity_item),
                 ("notifications", self.notifications_item),
                 ("restore_default_sink_on_quit", self.restore_sink_item),
+                ("log_file_enabled", self.log_file_item),
             ):
                 if changed(field):
                     item.set_active(getattr(state, field))
             for field, items in (
                 ("mode", self.mode_items),
                 ("startup_delay", self.startup_delay_items),
-                ("tray_icon", self.tray_icon_items),
                 ("discovery_method", self.discovery_method_items),
                 ("discovery_timeout", self.discovery_timeout_items),
                 ("discovery_retry_interval", self.discovery_retry_items),
@@ -3306,27 +4094,6 @@ class TrayApp:
                     item = items.get(getattr(state, field))
                     if item is not None:
                         item.set_active(True)
-            if state.tray_icon != self._tray_icon:
-                self._tray_icon = state.tray_icon
-                icon_name = TRAY_ICON_FILES.get(state.tray_icon, state.tray_icon)
-                try:
-                    self.indicator.set_icon_full(icon_name, APP_NAME)
-                except Exception:
-                    try:
-                        self.indicator.set_icon(icon_name)
-                    except Exception:
-                        pass
-                if self.xapp_icon is not None:
-                    try:
-                        self.xapp_icon.set_icon_name(_tray_icon_name(state.tray_icon))
-                    except Exception:
-                        pass
-                if self.status_icon is not None:
-                    pixbuf = _load_tray_pixbuf(state.tray_icon)
-                    if pixbuf is not None:
-                        self.status_icon.set_from_pixbuf(pixbuf)
-                    else:
-                        self.status_icon.set_from_icon_name(state.tray_icon)
             if changed("compat_codec"):
                 for item in self.compat_bitrate_items.values():
                     item.set_sensitive(state.compat_codec == "opus")
@@ -3483,14 +4250,14 @@ class TrayApp:
     def _run_menu_task(self, item, busy_label: str, task, on_success, error_title: str) -> None:
         if self._quitting or not item.get_sensitive():
             return
-        original_label = item.get_label()
-        item.set_label(busy_label)
+        original_label = getattr(item, "_bitperfect_base_label", item.get_label())
+        _set_menu_item_label(item, busy_label)
         item.set_sensitive(False)
 
         def finish(result, message):
             if self._quitting:
                 return False
-            item.set_label(original_label)
+            _set_menu_item_label(item, original_label)
             item.set_sensitive(True)
             if message is not None:
                 error = Gtk.MessageDialog(
@@ -3525,15 +4292,27 @@ class TrayApp:
             return
         self.engine.set_restore_default_sink_on_quit(bool(widget.get_active()))
 
+    def _on_log_file_toggled(self, widget: Gtk.CheckMenuItem) -> None:
+        if self._updating:
+            return
+        self.engine.set_log_file_enabled(bool(widget.get_active()))
+
+    def _on_clear_log(self, *_args) -> None:
+        if clear_log_files():
+            return
+        error = Gtk.MessageDialog(
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.OK,
+            text="Could not clear log file",
+        )
+        error.format_secondary_text(str(LOG_FILE))
+        error.run()
+        error.destroy()
+
     def _on_startup_delay_toggled(self, widget: Gtk.CheckMenuItem, value: float) -> None:
         if self._updating or not widget.get_active():
             return
         self.engine.set_startup_delay(value)
-
-    def _on_tray_icon_toggled(self, widget: Gtk.CheckMenuItem, icon: str) -> None:
-        if self._updating or not widget.get_active():
-            return
-        self.engine.set_tray_icon(icon)
 
     def _queue_menu_resize(self) -> None:
         if self.menu.get_mapped() or self.renderer_menu.get_mapped():
@@ -3613,7 +4392,7 @@ class TrayApp:
             if old_menu is not None and renderer_mapped:
                 old_menu.popdown()
             self.renderer_menu = menu
-            self.renderer_item.set_submenu(menu)
+            _set_menu_submenu(self.renderer_item, menu)
             if old_menu is not None:
                 old_menu.destroy()
             if renderer_mapped and main_mapped:
@@ -3655,11 +4434,11 @@ class TrayApp:
         dialog.set_copyright(f"Created by {APP_AUTHOR} · Copyright © 2026 {APP_AUTHOR}")
         try:
             logo = GdkPixbuf.Pixbuf.new_from_file_at_size(
-                str(ICON_DIR / f"{TRAY_ICON_FILES['audio-speakers']}.svg"), 96, 96
+                str(_app_icon_file()), 96, 96
             )
             dialog.set_logo(logo)
         except Exception:
-            dialog.set_logo_icon_name(_tray_icon_name("audio-speakers"))
+            dialog.set_logo_icon_name(APP_ICON_NAME)
         dialog.set_license_type(Gtk.License.GPL_3_0)
         dialog.set_wrap_license(True)
         dialog.connect("response", lambda d, _response: d.destroy())
@@ -3759,20 +4538,103 @@ class TrayApp:
 
 # ── Logging / main ────────────────────────────────────────────────────────────
 
-def setup_logging(debug: bool) -> None:
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
+_LOG_HANDLER_LOCK = threading.RLock()
+_FILE_LOG_HANDLER: Optional[logging.Handler] = None
+_NULL_LOG_HANDLER = logging.NullHandler()
+
+
+def _open_file_log_handler() -> Optional[logging.Handler]:
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         handler = logging.handlers.RotatingFileHandler(
             LOG_FILE, maxBytes=1_000_000, backupCount=2, encoding="utf-8"
         )
     except Exception:
-        handler = logging.StreamHandler(sys.stderr)
-    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
-    handler.setFormatter(formatter)
-    LOG.setLevel(logging.DEBUG if debug else logging.INFO)
-    LOG.handlers.clear()
+        return None
+    handler.setFormatter(logging.Formatter(_LOG_FORMAT))
+    return handler
+
+
+def _install_file_log_handler_locked() -> bool:
+    global _FILE_LOG_HANDLER
+    if _FILE_LOG_HANDLER is not None:
+        return True
+    handler = _open_file_log_handler()
+    if handler is None:
+        return False
     LOG.addHandler(handler)
-    LOG.propagate = False
+    _FILE_LOG_HANDLER = handler
+    return True
+
+
+def _remove_file_log_handler_locked() -> None:
+    global _FILE_LOG_HANDLER
+    handler = _FILE_LOG_HANDLER
+    _FILE_LOG_HANDLER = None
+    if handler is None:
+        return
+    LOG.removeHandler(handler)
+    try:
+        handler.acquire()
+        try:
+            handler.flush()
+            handler.close()
+        finally:
+            handler.release()
+    except Exception:
+        pass
+
+
+def setup_logging(debug: bool, log_to_file: bool = True) -> None:
+    global _FILE_LOG_HANDLER
+    with _LOG_HANDLER_LOCK:
+        for handler in list(LOG.handlers):
+            LOG.removeHandler(handler)
+            if handler is _NULL_LOG_HANDLER:
+                continue
+            try:
+                handler.close()
+            except Exception:
+                pass
+        _FILE_LOG_HANDLER = None
+        LOG.setLevel(logging.DEBUG if debug else logging.INFO)
+        LOG.propagate = False
+        LOG.addHandler(_NULL_LOG_HANDLER)
+        if log_to_file and not _install_file_log_handler_locked():
+            fallback = logging.StreamHandler(sys.stderr)
+            fallback.setFormatter(logging.Formatter(_LOG_FORMAT))
+            LOG.addHandler(fallback)
+
+
+def set_file_logging(enabled: bool) -> bool:
+    with _LOG_HANDLER_LOCK:
+        if enabled:
+            return _install_file_log_handler_locked()
+        _remove_file_log_handler_locked()
+        return False
+
+
+def clear_log_files() -> bool:
+    with _LOG_HANDLER_LOCK:
+        was_enabled = _FILE_LOG_HANDLER is not None
+        _remove_file_log_handler_locked()
+        paths = [LOG_FILE]
+        try:
+            if LOG_FILE.parent.exists():
+                paths.extend(LOG_FILE.parent.glob(f"{LOG_FILE.name}.*"))
+        except Exception:
+            pass
+        ok = True
+        for path in paths:
+            try:
+                if path.exists():
+                    path.unlink()
+            except Exception:
+                ok = False
+        if was_enabled:
+            _install_file_log_handler_locked()
+        return ok
 
 
 def run_headless(debug: bool) -> int:
@@ -3804,7 +4666,10 @@ def main() -> int:
     parser.add_argument("--no-tray", action="store_true", help="run the engine only (for debugging)")
     args = parser.parse_args()
 
-    setup_logging(args.debug)
+    settings = load_settings()
+    setup_logging(
+        args.debug, log_to_file=bool(settings.get("log_file_enabled", True))
+    )
     if args.no_tray:
         return run_headless(args.debug)
 
