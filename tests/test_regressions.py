@@ -1108,7 +1108,18 @@ class RendererMenuTests(unittest.TestCase):
             self.settle_layout()
             menu = self.tray.renderer_menu
             rows = [item for item in menu.get_children() if item.get_visible()]
-            self.assertEqual([item.get_label() for item in rows], expected)
+            # Long renderer names are truncated to 36 chars in the menu
+            # label; the full name stays in the tooltip.
+            self.assertEqual(
+                [item.get_label() for item in rows],
+                [
+                    name if len(name) <= 36 else name[:35].rstrip() + "\u2026"
+                    for name in expected
+                ],
+            )
+            for item, name in zip(rows, expected):
+                if len(name) > 36:
+                    self.assertIn(name, item.get_tooltip_text() or "")
             allocated = menu.get_allocation()
             self.assertGreaterEqual(allocated.height, sum(
                 item.get_preferred_height().natural_height for item in rows
