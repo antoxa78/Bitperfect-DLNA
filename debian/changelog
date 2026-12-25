@@ -1,3 +1,19 @@
+bitperfect-dlna (1.0.4) stable; urgency=medium
+
+  * Add CUE-sheet virtual track support for MPRIS local-file casting:
+    match sibling .cue tracks, seek to the track offset, keep contiguous
+    CUE transitions gapless, and advertise the full image duration so
+    renderer seeks are accepted immediately.
+  * Verify and retry deferred renderer seeks when an initial seek arrives
+    before the renderer is ready.
+  * Respect pauses initiated on the renderer for MPRIS and compatibility
+    streams while still syncing source-player pause/resume.
+  * Restore native tray submenus, add log-file controls, hide unavailable
+    playback controls, and replace icon choices with one bundled hicolor
+    app icon set.
+
+ -- Anton <anton.b1978@gmail.com>  Fri, 25 Dec 2026 10:34:11 +0200
+
 bitperfect-dlna (1.0.3) stable; urgency=medium
 
   * Clear the renderer's queued NextURI/NextURIMetaData when releasing a

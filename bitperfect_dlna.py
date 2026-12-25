@@ -87,6 +87,219 @@ def normalize_track_url(raw: str) -> Optional[Tuple[str, object]]:
     return None
 
 
+def _cue_unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1]
+    return value
+
+
+def _cue_time_ms(value: str) -> Optional[int]:
+    match = re.fullmatch(r"(\d+):(\d{1,2}):(\d{1,2})", value.strip())
+    if not match:
+        return None
+    minutes, seconds, frames = (int(group) for group in match.groups())
+    return (minutes * 60 + seconds) * 1000 + round(frames * 1000 / 75)
+
+
+def parse_cue_sheet(text: str) -> List[dict]:
+    """Parse the subset of CUE sheets needed to locate audio tracks.
+
+    Returns tracks in sheet order with ``file``, ``number``, ``title``,
+    ``performer``, ``album`` and ``start_ms`` (from INDEX 01)."""
+    tracks: List[dict] = []
+    album_title = ""
+    album_performer = ""
+    current_file: Optional[str] = None
+    current: Optional[dict] = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        keyword = parts[0].upper()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if keyword == "FILE":
+            match = re.match(r'(?:"([^"]+)"|(\S+))', rest)
+            if match:
+                current_file = match.group(1) or match.group(2)
+                current = None
+        elif keyword == "TRACK":
+            match = re.match(r"(\d+)", rest)
+            if not match:
+                continue
+            current = {
+                "file": current_file,
+                "number": int(match.group(1)),
+                "title": "",
+                "performer": album_performer,
+                "album": album_title,
+                "start_ms": None,
+            }
+            tracks.append(current)
+        elif keyword == "TITLE":
+            value = _cue_unquote(rest)
+            if current is None:
+                album_title = value
+            else:
+                current["title"] = value
+        elif keyword == "PERFORMER":
+            value = _cue_unquote(rest)
+            if current is None:
+                album_performer = value
+            else:
+                current["performer"] = value
+        elif keyword == "INDEX" and current is not None:
+            match = re.match(r"(\d+)\s+(.+)", rest)
+            if not match or int(match.group(1)) != 1:
+                continue
+            start_ms = _cue_time_ms(match.group(2))
+            if start_ms is not None:
+                current["start_ms"] = start_ms
+    for track in tracks:
+        if not track.get("performer"):
+            track["performer"] = album_performer
+        if not track.get("album"):
+            track["album"] = album_title
+    return tracks
+
+
+def _read_cue_sheet(path: Path) -> str:
+    data = path.read_bytes()
+    for encoding in ("utf-8-sig", "cp1251", "latin-1"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _cue_file_matches(cue_file: Optional[str], source: Path) -> bool:
+    if not cue_file:
+        return False
+    reference = cue_file.replace("\\", "/").rsplit("/", 1)[-1]
+    return reference.casefold() == source.name.casefold()
+
+
+def _cue_norm(value: object) -> str:
+    return " ".join(str(value or "").split()).casefold()
+
+
+def find_cue_track(
+    source: Path,
+    metadata: dict,
+    track_number: int = 0,
+    file_duration_ms: int = 0,
+) -> Optional[dict]:
+    """Match an MPRIS local-file track to a sibling CUE sheet track.
+
+    Many MPRIS players expose CUE-sheet tracks as the containing FLAC/image
+    URL while reporting the virtual track's title and duration. Returns the
+    matching CUE segment with ``start_ms``/``end_ms`` so the renderer can be
+    positioned at the track instead of playing the image from byte zero."""
+    try:
+        directory = source.resolve().parent
+        cue_paths = sorted(
+            entry for entry in directory.iterdir()
+            if entry.is_file() and entry.suffix.casefold() == ".cue"
+        )
+    except OSError:
+        return None
+    candidates: List[dict] = []
+    for cue_path in cue_paths:
+        try:
+            tracks = parse_cue_sheet(_read_cue_sheet(cue_path))
+        except Exception:
+            continue
+        file_tracks = [
+            track for track in tracks
+            if _cue_file_matches(track.get("file"), source)
+            and track.get("start_ms") is not None
+        ]
+        if not file_tracks:
+            continue
+        file_tracks.sort(key=lambda track: (track["start_ms"], track.get("number", 0)))
+        for index, track in enumerate(file_tracks):
+            start_ms = int(track["start_ms"])
+            end_ms: Optional[int] = None
+            for following in file_tracks[index + 1:]:
+                following_start = int(following["start_ms"])
+                if following_start > start_ms:
+                    end_ms = following_start
+                    break
+            if end_ms is None and file_duration_ms > start_ms:
+                end_ms = file_duration_ms
+            candidates.append({
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+                "title": track.get("title") or "",
+                "performer": track.get("performer") or "",
+                "album": track.get("album") or "",
+                "number": track.get("number") or 0,
+                "cue_path": str(cue_path),
+            })
+    if not candidates:
+        return None
+
+    length_ms = int(metadata.get("length_us") or 0) // 1000
+    title = _cue_norm(metadata.get("title"))
+    artist = _cue_norm(metadata.get("artist"))
+    album = _cue_norm(metadata.get("album"))
+    best: Optional[dict] = None
+    best_score = 0
+    for candidate in candidates:
+        start_ms = int(candidate["start_ms"])
+        end_ms = candidate.get("end_ms")
+        if length_ms > 0 and end_ms is None:
+            end_ms = start_ms + length_ms
+            candidate["end_ms"] = end_ms
+        segment_ms = (end_ms - start_ms) if end_ms is not None and end_ms > start_ms else None
+
+        candidate_title = _cue_norm(candidate.get("title"))
+        title_ok = bool(title and candidate_title and title == candidate_title)
+        if title and candidate_title:
+            if not title_ok:
+                continue
+        number_ok = bool(
+            track_number and candidate.get("number") == track_number
+        )
+        duration_ok = False
+        if length_ms > 0 and segment_ms:
+            tolerance = max(1500, int(segment_ms * 0.02))
+            if abs(segment_ms - length_ms) > tolerance:
+                continue
+            duration_ok = True
+        elif length_ms > 0 and not segment_ms:
+            continue
+        else:
+            duration_ok = True
+
+        if not (title_ok or (number_ok and duration_ok)):
+            continue
+        score = 0
+        if title_ok:
+            score += 60
+        if number_ok:
+            score += 25
+        elif track_number and candidate.get("number"):
+            score -= 15
+        if duration_ok and length_ms > 0:
+            score += 50
+        candidate_artist = _cue_norm(candidate.get("performer"))
+        if artist and candidate_artist:
+            if artist == candidate_artist:
+                score += 5
+            else:
+                score -= 10
+        candidate_album = _cue_norm(candidate.get("album"))
+        if album and candidate_album and album == candidate_album:
+            score += 5
+        if score > best_score:
+            best = candidate
+            best_score = score
+    return best
+
+
 def format_seek_target(ms: int) -> str:
     ms = max(0, int(ms))
     return f"{ms // 3_600_000:02d}:{(ms // 60_000) % 60:02d}:{(ms // 1000) % 60:02d}.{ms % 1000:03d}"
@@ -99,7 +312,7 @@ def guess_url_mime(url: str) -> str:
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -854,11 +1067,26 @@ class Engine:
         self.mpris_key: Optional[str] = None
         self.mpris_url: Optional[str] = None
         self.mpris_mime: Optional[str] = None
+        self.mpris_kind: Optional[str] = None
+        self.mpris_source: Optional[str] = None
+        # Virtual CUE-sheet track range (start_ms/end_ms) when an MPRIS
+        # player reports a whole-image URL for an individual CUE track.
+        self.mpris_cue: Optional[dict] = None
+        # Actual media resource duration advertised in DIDL. CUE tracks use
+        # the whole image duration so seek targets past the virtual track end
+        # pass renderer validation.
+        self.mpris_resource_duration_us = 0
         self.mpris_meta_key: Optional[tuple] = None
         self.mpris_server: Optional[direct.FileServer] = None
         self.mpris_seekable = False
         self.mpris_grace_until = 0.0
         self.mpris_pending_seek_us = 0
+        self.mpris_seek_attempts = 0
+        # True when the renderer was paused because the MPRIS source itself
+        # paused; resuming that source may Play the renderer again. Pauses
+        # initiated on the renderer while the source keeps playing stay
+        # paused instead of being auto-resumed.
+        self.mpris_paused_by_source = False
         self.mpris_player_bus: Optional[str] = None
         self.mpris_hist: Optional[dict] = None
         self.mpris_seen_active = False
@@ -1477,6 +1705,10 @@ class Engine:
             "trackid": str(meta.get("mpris:trackid") or ""),
             "normalized": normalized,
         }
+        try:
+            info["track_number"] = max(0, int(meta.get("xesam:trackNumber") or 0))
+        except (TypeError, ValueError):
+            info["track_number"] = 0
         if normalized is not None:
             kind, source = normalized
             if kind == "url":
@@ -1532,25 +1764,60 @@ class Engine:
         self.mpris_key = None
         self.mpris_url = None
         self.mpris_mime = None
+        self.mpris_kind = None
+        self.mpris_source = None
+        self.mpris_cue = None
+        self.mpris_resource_duration_us = 0
         self.mpris_meta_key = None
         self.mpris_server = None
         self.mpris_seekable = False
         self.mpris_grace_until = 0.0
         self.mpris_pending_seek_us = 0
+        self.mpris_seek_attempts = 0
+        self.mpris_paused_by_source = False
         self.mpris_hist = None
         self.mpris_seen_active = False
         self._mpris_audio_properties = {}
+
+    def _mpris_seek_target_us(self, position_us: int) -> int:
+        start_ms = int((self.mpris_cue or {}).get("start_ms") or 0)
+        return max(0, int(position_us)) + start_ms * 1000
+
+    def _mpris_needs_seek(self, position_us: int) -> bool:
+        cue_start_ms = int((self.mpris_cue or {}).get("start_ms") or 0)
+        return position_us > 1_000_000 or cue_start_ms > 0
+
+    @staticmethod
+    def _mpris_didl_metadata(metadata: dict, resource_duration_us: int) -> dict:
+        if resource_duration_us <= 0:
+            return metadata
+        result = dict(metadata)
+        result["length_us"] = int(resource_duration_us)
+        return result
 
     def _mpris_start(self, renderer: core.Renderer, info: dict, position_us: int) -> None:
         kind = info["kind"]
         source = info["source"]
         metadata = info["metadata"]
         server: Optional[direct.FileServer] = None
+        file_meta: Optional[dict] = None
+        cue: Optional[dict] = None
+        resource_duration_us = 0
+        resolved_source = str(source)
         if kind == "file":
             path = Path(source)
             if not path.is_file():
                 raise RuntimeError(f"not a file: {path}")
+            resolved_source = str(path.resolve())
             mime = direct.mime_for(path)
+            file_meta = direct.probe_metadata(path)
+            resource_duration_us = max(
+                0, int(file_meta.get("duration_ms") or 0)
+            ) * 1000
+            cue = find_cue_track(
+                path, metadata, int(info.get("track_number") or 0),
+                int(file_meta.get("duration_ms") or 0),
+            )
             server = direct.FileServer(path, mime, 0)
             server.start()
             remote_host = urllib.parse.urlsplit(renderer.location).hostname or "127.0.0.1"
@@ -1559,17 +1826,24 @@ class Engine:
         else:
             url = str(source)
             mime = guess_url_mime(url)
+        cue_start_ms = int((cue or {}).get("start_ms") or 0)
+        seek_target_us = max(0, int(position_us)) + cue_start_ms * 1000
+        needs_seek = (
+            server is not None
+            and (position_us > 1_000_000 or cue_start_ms > 0)
+        )
+        didl_metadata = self._mpris_didl_metadata(metadata, resource_duration_us)
         try:
             self._ensure_volume(renderer)
             self._call(renderer, "SetAVTransportURI", {
                 "InstanceID": "0",
                 "CurrentURI": url,
-                "CurrentURIMetaData": self._didl(url, mime, metadata),
+                "CurrentURIMetaData": self._didl(url, mime, didl_metadata),
             })
             self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
             self.mpris_grace_until = time.monotonic() + 2.5
-            if server is not None and position_us > 1_000_000:
-                self._try_seek(renderer, position_us)
+            if needs_seek:
+                self._try_seek(renderer, seek_target_us)
         except Exception:
             if server is not None:
                 server.shutdown()
@@ -1579,25 +1853,36 @@ class Engine:
         self.mpris_key = info["key"]
         self.mpris_url = url
         self.mpris_mime = mime
+        self.mpris_kind = kind
+        self.mpris_source = resolved_source if kind == "file" else url
+        self.mpris_cue = cue
+        self.mpris_resource_duration_us = resource_duration_us if kind == "file" else 0
         self.mpris_meta_key = (
             metadata.get("title"), metadata.get("artist"),
             metadata.get("album"), metadata.get("length_us"),
         )
         self.mpris_server = server
         self.mpris_seekable = server is not None
-        self.mpris_pending_seek_us = 0
+        self.mpris_pending_seek_us = seek_target_us if needs_seek else 0
+        self.mpris_seek_attempts = 0
+        self.mpris_paused_by_source = False
         self.mpris_player_bus = info["bus"]
         self.mpris_seen_active = False
         if kind == "file":
-            self._mpris_audio_properties = direct.audio_properties(
-                direct.probe_metadata(Path(source))
-            )
+            self._mpris_audio_properties = direct.audio_properties(file_meta or {})
         else:
             self._mpris_audio_properties = self._url_audio_properties(url)
         if old_server is not None:
             old_server.shutdown()
-        LOG.info("Bit-perfect cast: %s (%s) -> %s",
-                 metadata.get("title") or url, info.get("identity"), url)
+        if cue is not None:
+            LOG.info(
+                "Bit-perfect cast: %s (CUE offset %dms) (%s) -> %s",
+                metadata.get("title") or url, cue["start_ms"],
+                info.get("identity"), url,
+            )
+        else:
+            LOG.info("Bit-perfect cast: %s (%s) -> %s",
+                     metadata.get("title") or url, info.get("identity"), url)
 
     def _url_audio_properties(self, url: str) -> Dict[str, object]:
         cached = self._stream_properties_cache.get(url)
@@ -1618,12 +1903,60 @@ class Engine:
         self._call(renderer, "SetAVTransportURI", {
             "InstanceID": "0",
             "CurrentURI": url,
-            "CurrentURIMetaData": self._didl(url, self.mpris_mime or "audio/mpeg", metadata),
+            "CurrentURIMetaData": self._didl(
+                url, self.mpris_mime or "audio/mpeg",
+                self._mpris_didl_metadata(metadata, self.mpris_resource_duration_us),
+            ),
         })
         self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
         self.mpris_grace_until = time.monotonic() + 2.5
-        if self.mpris_seekable and position_us > 1_000_000:
-            self._try_seek(renderer, position_us)
+        needs_seek = self.mpris_seekable and self._mpris_needs_seek(position_us)
+        if needs_seek:
+            target_us = self._mpris_seek_target_us(position_us)
+            self._try_seek(renderer, target_us)
+            self.mpris_pending_seek_us = target_us
+        else:
+            self.mpris_pending_seek_us = 0
+        self.mpris_seek_attempts = 0
+        self.mpris_paused_by_source = False
+
+    def _mpris_verify_pending_seek(self, renderer: core.Renderer, position_us: int) -> None:
+        """Retry/verify the initial seek once the renderer is playing.
+
+        UPnP renderers often ignore a Seek sent immediately after
+        SetAVTransportURI/Play while still TRANSITIONING; the next polled
+        PLAYING state is the first reliable point to seek. Query the
+        renderer position once enough to avoid repeated seeks."""
+        if self.mpris_pending_seek_us <= 0 or not self.mpris_seekable:
+            return
+        expected_us = self._mpris_seek_target_us(position_us)
+        expected_ms = expected_us // 1000
+        current_ms: Optional[int] = None
+        try:
+            position_xml = self._call(renderer, "GetPositionInfo", {"InstanceID": "0"})
+            match = re.search(r"<RelTime>([^<]*)</RelTime>", position_xml)
+            if match:
+                current_ms = self._position_ms(match.group(1))
+        except Exception as exc:
+            LOG.debug("Pending seek position query failed: %s", exc)
+        if current_ms is not None and abs(current_ms - expected_ms) <= 3000:
+            self.mpris_pending_seek_us = 0
+            self.mpris_seek_attempts = 0
+            return
+        if self.mpris_seek_attempts >= 4:
+            LOG.debug(
+                "Pending MPRIS seek not confirmed (renderer=%sms target=%dms)",
+                current_ms, expected_ms,
+            )
+            self.mpris_pending_seek_us = 0
+            self.mpris_seek_attempts = 0
+            return
+        self.mpris_seek_attempts += 1
+        LOG.info(
+            "Applying deferred MPRIS seek: renderer=%sms target=%dms (attempt %d)",
+            current_ms, expected_ms, self.mpris_seek_attempts,
+        )
+        self._try_seek(renderer, expected_us)
 
     def _mpris_ensure_playing(self, renderer: core.Renderer, info: dict, meta_key: tuple, position_us: int) -> None:
         metadata = info["metadata"]
@@ -1643,7 +1976,12 @@ class Engine:
                 self._call(renderer, "SetNextAVTransportURI", {
                     "InstanceID": "0",
                     "NextURI": self.mpris_url,
-                    "NextURIMetaData": self._didl(self.mpris_url, self.mpris_mime or "audio/mpeg", metadata),
+                    "NextURIMetaData": self._didl(
+                        self.mpris_url, self.mpris_mime or "audio/mpeg",
+                        self._mpris_didl_metadata(
+                            metadata, self.mpris_resource_duration_us
+                        ),
+                    ),
                 })
                 self.mpris_meta_key = meta_key
             except Exception:
@@ -1651,22 +1989,31 @@ class Engine:
         if self.mpris_url is not None and uri != self.mpris_url and state not in ("TRANSITIONING",):
             self._mpris_restore(renderer, metadata, position_us)
             return
-        if state in ("PLAYING", "TRANSITIONING"):
+        if state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"):
+            if state == "PLAYING":
+                self.mpris_paused_by_source = False
+                self._mpris_verify_pending_seek(renderer, position_us)
+            elif state == "PAUSED_PLAYBACK" and self.mpris_paused_by_source:
+                # The source itself was paused and is playing again; resume
+                # the renderer we paused for it. A renderer-initiated pause
+                # leaves this flag false and stays paused.
+                self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+                self.mpris_grace_until = now + 2.5
+                self.mpris_paused_by_source = False
+                if self.mpris_seekable and self._mpris_needs_seek(position_us):
+                    target_us = self._mpris_seek_target_us(position_us)
+                    self._try_seek(renderer, target_us)
+                    self.mpris_pending_seek_us = target_us
+                    self.mpris_seek_attempts = 0
             return
         if now < self.mpris_grace_until:
             return
-        if state in ("PAUSED_PLAYBACK", "STOPPED") and uri == self.mpris_url:
-            if state == "PAUSED_PLAYBACK" or not self.mpris_seekable:
-                self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
-                self.mpris_grace_until = now + 2.5
-                if self.mpris_seekable and position_us > 1_000_000:
-                    self._try_seek(renderer, position_us)
-                return
-        if state in ("PAUSED_PLAYBACK", "UNKNOWN"):
+        if state == "UNKNOWN":
             self._mpris_restore(renderer, metadata, position_us)
 
     def _mpris_ensure_paused(self, renderer: core.Renderer, info: dict, meta_key: tuple) -> None:
         metadata = info["metadata"]
+        self.mpris_paused_by_source = True
         state, _uri = self._state_and_uri(renderer)
         now = time.monotonic()
         if state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"):
@@ -1683,7 +2030,12 @@ class Engine:
                 self._call(renderer, "SetNextAVTransportURI", {
                     "InstanceID": "0",
                     "NextURI": self.mpris_url,
-                    "NextURIMetaData": self._didl(self.mpris_url, self.mpris_mime or "audio/mpeg", metadata),
+                    "NextURIMetaData": self._didl(
+                        self.mpris_url, self.mpris_mime or "audio/mpeg",
+                        self._mpris_didl_metadata(
+                            metadata, self.mpris_resource_duration_us
+                        ),
+                    ),
                 })
                 self.mpris_meta_key = meta_key
             except Exception:
@@ -1716,6 +2068,53 @@ class Engine:
         }
         return pending
 
+    def _mpris_continue_cue(self, info: dict, meta_key: tuple) -> bool:
+        """Keep the current file playing when the MPRIS player advances to
+        the next contiguous CUE-sheet track in the same image. The renderer
+        already crossed the boundary inside the uninterrupted FLAC stream;
+        only local metadata needs updating. Non-contiguous jumps still go
+        through a fresh cast with an offset seek."""
+        if self.mpris_kind != "file" or self.mpris_cue is None or self.mpris_url is None:
+            return False
+        if info.get("kind") != "file" or not self.mpris_source:
+            return False
+        source = info.get("source")
+        if not source:
+            return False
+        try:
+            path = Path(str(source))
+            if str(path.resolve()) != self.mpris_source:
+                return False
+        except OSError:
+            return False
+        previous_end_ms = self.mpris_cue.get("end_ms")
+        if previous_end_ms is None:
+            return False
+        file_meta = direct.probe_metadata(path)
+        metadata = info.get("metadata") or {}
+        cue = find_cue_track(
+            path, metadata, int(info.get("track_number") or 0),
+            int(file_meta.get("duration_ms") or 0),
+        )
+        if cue is None:
+            return False
+        if abs(int(cue.get("start_ms") or 0) - int(previous_end_ms)) > 1500:
+            return False
+        previous = self.mpris_cue
+        self.mpris_key = info["key"]
+        self.mpris_meta_key = meta_key
+        self.mpris_cue = cue
+        self.mpris_player_bus = info["bus"]
+        self.mpris_pending_seek_us = 0
+        self.mpris_seek_attempts = 0
+        self.mpris_paused_by_source = False
+        self._mpris_audio_properties = direct.audio_properties(file_meta)
+        LOG.info(
+            "Gapless CUE transition: %s -> %s (same file, continuing without seek)",
+            previous.get("title") or "", cue.get("title") or "",
+        )
+        return True
+
     def _handle_mpris(self, renderer: core.Renderer, info: dict, action_state: str) -> None:
         if info is None or info.get("normalized") is None:
             return
@@ -1729,7 +2128,8 @@ class Engine:
         seek_pending = self._detect_mpris_seek(info)
         if action_state == "playing":
             if self.mpris_key != info["key"]:
-                self._mpris_start(renderer, info, position_us)
+                if not self._mpris_continue_cue(info, meta_key):
+                    self._mpris_start(renderer, info, position_us)
             else:
                 self._mpris_ensure_playing(renderer, info, meta_key, position_us)
             self.mpris_player_bus = info["bus"]
@@ -1737,7 +2137,10 @@ class Engine:
             if self.mpris_key == info["key"]:
                 self._mpris_ensure_paused(renderer, info, meta_key)
         if seek_pending is not None and self.mpris_key == info["key"]:
-            self._try_seek(renderer, seek_pending)
+            target_us = self._mpris_seek_target_us(seek_pending)
+            self._try_seek(renderer, target_us)
+            self.mpris_pending_seek_us = target_us
+            self.mpris_seek_attempts = 0
 
     # ── External manual cast override (dlna_cast_file.py / fooyin Run) ───
 
@@ -1872,9 +2275,13 @@ class Engine:
             return
         if state in ("PLAYING", "TRANSITIONING"):
             return
+        # A pause initiated on the renderer must be respected; restoring or
+        # sending Play here would make the stream start playing again.
+        if state == "PAUSED_PLAYBACK":
+            return
         if now < self.compat_grace_until:
             return
-        if state in ("PAUSED_PLAYBACK", "UNKNOWN"):
+        if state == "UNKNOWN":
             self._compat_restore(renderer)
 
     def _compat_restore(self, renderer: core.Renderer) -> None:

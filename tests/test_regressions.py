@@ -249,6 +249,228 @@ class EngineTests(unittest.TestCase):
         self.engine._publish()
         self.assertEqual(self.states[-1].audio_properties, "")
 
+    CUE_TEXT = """\
+PERFORMER "Swing Out Sister"
+TITLE "Where Our Love Grows"
+FILE "album.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "Love Won't Let You Down"
+    PERFORMER "Swing Out Sister"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Where Our Love Grows"
+    PERFORMER "Swing Out Sister"
+    INDEX 01 04:20:03
+  TRACK 03 AUDIO
+    TITLE "When The Laughter is Over"
+    PERFORMER "Swing Out Sister"
+    INDEX 01 08:15:41
+  TRACK 10 AUDIO
+    TITLE "Happy Ending"
+    PERFORMER "Swing Out Sister"
+    INDEX 01 35:22:68
+  TRACK 11 AUDIO
+    TITLE "La Source"
+    PERFORMER "Swing Out Sister"
+    INDEX 01 39:37:70
+"""
+
+    @staticmethod
+    def _cue_file_meta():
+        return {
+            "title": "Where Our Love Grows", "artist": "Swing Out Sister",
+            "album": "Where Our Love Grows", "duration_ms": 2843520,
+            "codec": "FLAC", "sample_rate": 44100, "bit_depth": 16,
+            "bitrate_kbps": 1411,
+        }
+
+    def _cue_media(self, tmp):
+        path = Path(tmp) / "album.flac"
+        path.write_bytes(b"audio")
+        cue_path = Path(tmp) / "album.cue"
+        cue_path.write_text(self.CUE_TEXT, encoding="utf-8")
+
+        def make_info(trackid, title, length_us, track_number):
+            metadata = {
+                "title": title,
+                "artist": "Swing Out Sister",
+                "album": "Where Our Love Grows",
+                "length_us": length_us,
+            }
+            return {
+                "kind": "file", "source": str(path),
+                "key": f"file:{trackid}|{path}", "trackid": trackid,
+                "normalized": ("file", str(path)),
+                "bus": "org.mpris.MediaPlayer2.DeaDBeeF",
+                "identity": "DeaDBeeF", "suffix": "deadbeef",
+                "status": "Playing", "position_us": 0,
+                "metadata": metadata, "track_number": track_number,
+            }
+
+        return (
+            path,
+            cue_path,
+            make_info("10", "Happy Ending", 255026768, 10),
+            make_info("11", "La Source", 465587000, 11),
+            make_info("2", "Where Our Love Grows", 235507000, 2),
+            make_info("full", "Where Our Love Grows", 2843520000, 2),
+        )
+
+    def test_mpris_cue_track_seeks_to_cue_offset(self):
+        device = renderer()
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _cue, info10, _info11, _info2, _full = self._cue_media(tmp)
+            server = Mock()
+            server.port = 12346
+            server.track_path = "/track/album.flac"
+            self.engine._ensure_volume = Mock()
+            self.engine._call = Mock(return_value="")
+            self.engine._try_seek = Mock()
+            with patch.object(direct, "FileServer", return_value=server), \
+                    patch.object(direct, "probe_metadata", return_value=self._cue_file_meta()), \
+                    patch.object(core, "local_ip_for", return_value="127.0.0.1"):
+                self.engine._mpris_start(device, info10, 0)
+
+                self.assertEqual(self.engine.mpris_source, str(path.resolve()))
+                self.assertEqual(self.engine.mpris_cue["start_ms"], 2122907)
+                self.assertEqual(self.engine.mpris_cue["end_ms"], 2377933)
+                self.assertEqual(self.engine.mpris_cue["title"], "Happy Ending")
+                self.assertEqual(self.engine.mpris_resource_duration_us, 2843520000)
+                self.engine._try_seek.assert_called_once_with(device, 2122907000)
+                actions = [call.args[1] for call in self.engine._call.call_args_list]
+                self.assertEqual(actions, ["SetAVTransportURI", "Play"])
+                didl = self.engine._call.call_args_list[0].args[2]["CurrentURIMetaData"]
+                self.assertIn("Happy Ending", didl)
+                # Advertise the full image duration so the renderer accepts
+                # the CUE-offset seek before ExoPlayer knows the real length.
+                self.assertIn('duration="00:47:23"', didl)
+                self.assertTrue(self.engine._mpris_needs_seek(0))
+                self.assertEqual(
+                    self.engine._mpris_seek_target_us(5_000_000),
+                    2122907000 + 5_000_000,
+                )
+            self.engine._release_mpris(None, stop=False)
+
+    def test_mpris_contiguous_cue_track_continues_without_recat(self):
+        device = renderer()
+        with tempfile.TemporaryDirectory() as tmp:
+            _path, _cue, info10, info11, _info2, _full = self._cue_media(tmp)
+            server = Mock()
+            server.port = 12346
+            server.track_path = "/track/album.flac"
+            self.engine._ensure_volume = Mock()
+            self.engine._call = Mock(return_value="")
+            self.engine._try_seek = Mock()
+            with patch.object(direct, "FileServer", return_value=server) as file_server, \
+                    patch.object(direct, "probe_metadata", return_value=self._cue_file_meta()), \
+                    patch.object(core, "local_ip_for", return_value="127.0.0.1"):
+                self.engine._mpris_start(device, info10, 0)
+                self.engine._call.reset_mock()
+                self.engine._try_seek.reset_mock()
+                self.engine._handle_mpris(device, info11, "playing")
+
+                self.assertEqual(self.engine.mpris_key, info11["key"])
+                self.assertEqual(self.engine.mpris_cue["title"], "La Source")
+                self.assertEqual(self.engine.mpris_cue["start_ms"], 2377933)
+                self.assertEqual(self.engine.mpris_cue["end_ms"], 2843520)
+                self.assertEqual(
+                    self.engine.mpris_meta_key,
+                    ("La Source", "Swing Out Sister", "Where Our Love Grows", 465587000),
+                )
+                self.assertEqual(file_server.call_count, 1)
+                server.shutdown.assert_not_called()
+                self.engine._call.assert_not_called()
+                self.engine._try_seek.assert_not_called()
+
+    def test_mpris_pending_cue_seek_is_retried_when_renderer_ignores_initial_seek(self):
+        device = renderer()
+        with tempfile.TemporaryDirectory() as tmp:
+            _path, _cue, info10, _info11, _info2, _full = self._cue_media(tmp)
+            server = Mock()
+            server.port = 12346
+            server.track_path = "/track/album.flac"
+            self.engine._ensure_volume = Mock()
+            self.engine._call = Mock(return_value="")
+            self.engine._try_seek = Mock()
+            with patch.object(direct, "FileServer", return_value=server), \
+                    patch.object(direct, "probe_metadata", return_value=self._cue_file_meta()), \
+                    patch.object(core, "local_ip_for", return_value="127.0.0.1"):
+                self.engine._mpris_start(device, info10, 0)
+            self.assertGreater(self.engine.mpris_pending_seek_us, 0)
+            self.engine._try_seek.reset_mock()
+            meta_key = (
+                "Happy Ending", "Swing Out Sister",
+                "Where Our Love Grows", 255026768,
+            )
+            self.engine._state_and_uri = Mock(return_value=(
+                "PLAYING", self.engine.mpris_url,
+            ))
+            # First PLAYING poll: renderer is still near byte zero, so the
+            # initial seek (sent while TRANSITIONING) must be retried.
+            self.engine._call = Mock(return_value="<RelTime>00:00:10</RelTime>")
+            self.engine._mpris_ensure_playing(
+                device, info10, meta_key, 10_000_000,
+            )
+            expected_us = 2122907000 + 10_000_000
+            self.engine._try_seek.assert_called_once_with(device, expected_us)
+            self.assertGreater(self.engine.mpris_pending_seek_us, 0)
+            # Next poll: renderer now reports the expected file position.
+            self.engine._call = Mock(return_value="<RelTime>00:35:33</RelTime>")
+            self.engine._mpris_ensure_playing(
+                device, info10, meta_key, 11_000_000,
+            )
+            self.assertEqual(self.engine._try_seek.call_count, 1)
+            self.assertEqual(self.engine.mpris_pending_seek_us, 0)
+            self.engine._release_mpris(None, stop=False)
+
+    def test_mpris_non_contiguous_cue_jump_recats_at_new_offset(self):
+        device = renderer()
+        with tempfile.TemporaryDirectory() as tmp:
+            _path, _cue, info10, _info11, info2, _full = self._cue_media(tmp)
+            server1 = Mock()
+            server1.port = 12346
+            server1.track_path = "/track/album.flac"
+            server2 = Mock()
+            server2.port = 12347
+            server2.track_path = "/track/album.flac"
+            self.engine._ensure_volume = Mock()
+            self.engine._call = Mock(return_value="")
+            self.engine._try_seek = Mock()
+            with patch.object(direct, "FileServer", side_effect=[server1, server2]), \
+                    patch.object(direct, "probe_metadata", return_value=self._cue_file_meta()), \
+                    patch.object(core, "local_ip_for", return_value="127.0.0.1"):
+                self.engine._mpris_start(device, info10, 0)
+                self.engine._call.reset_mock()
+                self.engine._try_seek.reset_mock()
+                self.engine._handle_mpris(device, info2, "playing")
+
+                actions = [call.args[1] for call in self.engine._call.call_args_list]
+                self.assertEqual(actions, ["SetAVTransportURI", "Play"])
+                self.engine._try_seek.assert_called_once_with(device, 260040000)
+                self.assertEqual(self.engine.mpris_cue["title"], "Where Our Love Grows")
+                self.assertEqual(self.engine.mpris_cue["start_ms"], 260040)
+                self.assertEqual(self.engine.mpris_cue["end_ms"], 495547)
+                server1.shutdown.assert_called_once()
+                server2.start.assert_called_once()
+
+    def test_mpris_full_album_file_is_not_treated_as_cue_track(self):
+        device = renderer()
+        with tempfile.TemporaryDirectory() as tmp:
+            _path, _cue, _info10, _info11, _info2, full = self._cue_media(tmp)
+            server = Mock()
+            server.port = 12346
+            server.track_path = "/track/album.flac"
+            self.engine._ensure_volume = Mock()
+            self.engine._call = Mock(return_value="")
+            self.engine._try_seek = Mock()
+            with patch.object(direct, "FileServer", return_value=server), \
+                    patch.object(direct, "probe_metadata", return_value=self._cue_file_meta()), \
+                    patch.object(core, "local_ip_for", return_value="127.0.0.1"):
+                self.engine._mpris_start(device, full, 0)
+            self.assertIsNone(self.engine.mpris_cue)
+            self.engine._try_seek.assert_not_called()
+            self.engine._release_mpris(None, stop=False)
+
     def test_mpris_stream_publishes_probed_audio_properties(self):
         url = "https://radio.test/stream"
         info = {
@@ -528,6 +750,22 @@ class EngineTests(unittest.TestCase):
         self.engine._publish()
         self.assertEqual(self.states[-1].audio_properties, "Opus · 48 kHz · 192 kbps")
 
+    def test_renderer_pause_is_not_restored_for_compat_stream(self):
+        device = renderer()
+        self.engine.compat_active = True
+        self.engine.compat_url = "http://stream.test/stream.flac"
+        self.engine.compat_server = Mock()
+        self.engine.compat_seen_active = True
+        self.engine.compat_grace_until = 0.0
+        self.engine._state_and_uri = Mock(return_value=(
+            "PAUSED_PLAYBACK", self.engine.compat_url,
+        ))
+        self.engine._call = Mock()
+        self.engine._handle_compat(device)
+        self.engine._call.assert_not_called()
+        self.assertTrue(self.engine.compat_active)
+        self.assertFalse(self.engine.compat_suppressed)
+
     def test_renderer_stop_releases_compat_cast_without_restart(self):
         device = renderer()
         self.engine.compat_active = True
@@ -580,6 +818,75 @@ class EngineTests(unittest.TestCase):
         ]
         self.engine._tick()
         self.engine._start_compat.assert_called_once_with(device)
+
+    def test_renderer_pause_is_not_auto_resumed_for_mpris_stream(self):
+        device = renderer()
+        url = "https://radio.test/stream"
+        info = {
+            "kind": "url", "source": url, "key": f"url:{url}",
+            "suffix": "rustradio",
+            "bus": "org.mpris.MediaPlayer2.rustradio",
+            "identity": "Rust Radio", "status": "Playing",
+            "normalized": ("url", url), "trackid": "",
+            "metadata": {
+                "title": "Station", "artist": "", "album": "", "length_us": 0,
+            },
+        }
+        meta_key = ("Station", "", "", 0)
+        self.engine.mpris_key = info["key"]
+        self.engine.mpris_url = url
+        self.engine.mpris_mime = "audio/mpeg"
+        self.engine.mpris_meta_key = meta_key
+        self.engine.mpris_seen_active = True
+        self.engine.mpris_grace_until = 0.0
+        self.engine.mpris_paused_by_source = False
+        self.engine._state_and_uri = Mock(return_value=(
+            "PAUSED_PLAYBACK", url,
+        ))
+        self.engine._call = Mock()
+        self.engine._mpris_ensure_playing(device, info, meta_key, 0)
+        self.engine._call.assert_not_called()
+        self.assertEqual(self.engine.mpris_key, info["key"])
+        self.assertFalse(self.engine.mpris_paused_by_source)
+
+    def test_mpris_source_pause_then_resume_controls_renderer(self):
+        device = renderer()
+        url = "https://radio.test/stream"
+        info = {
+            "kind": "url", "source": url, "key": f"url:{url}",
+            "suffix": "rustradio",
+            "bus": "org.mpris.MediaPlayer2.rustradio",
+            "identity": "Rust Radio", "status": "Paused",
+            "normalized": ("url", url), "trackid": "",
+            "metadata": {
+                "title": "Station", "artist": "", "album": "", "length_us": 0,
+            },
+        }
+        meta_key = ("Station", "", "", 0)
+        self.engine.mpris_key = info["key"]
+        self.engine.mpris_url = url
+        self.engine.mpris_mime = "audio/mpeg"
+        self.engine.mpris_meta_key = meta_key
+        self.engine.mpris_seen_active = True
+        self.engine.mpris_grace_until = 0.0
+        self.engine._state_and_uri = Mock(return_value=("PLAYING", url))
+        self.engine._call = Mock(return_value="")
+        self.engine._mpris_ensure_paused(device, info, meta_key)
+        self.assertEqual(
+            self.engine._call.call_args.args[1], "Pause",
+        )
+        self.assertTrue(self.engine.mpris_paused_by_source)
+        # Source still paused while renderer reports paused: stay paused.
+        self.engine._call.reset_mock()
+        self.engine._state_and_uri.return_value = ("PAUSED_PLAYBACK", url)
+        self.engine._mpris_ensure_paused(device, info, meta_key)
+        self.engine._call.assert_not_called()
+        # Source resumes: renderer paused by the source is played again.
+        self.engine._mpris_ensure_playing(device, info, meta_key, 0)
+        self.assertEqual(
+            self.engine._call.call_args.args[1], "Play",
+        )
+        self.assertFalse(self.engine.mpris_paused_by_source)
 
     def test_renderer_stop_releases_mpris_cast_without_restart(self):
         device = renderer()
@@ -928,6 +1235,21 @@ class PulseOutputsTests(unittest.TestCase):
 
 
 class MetadataTests(unittest.TestCase):
+    def test_mpris_parse_extracts_track_number(self):
+        info = app.Engine._parse_player({
+            "bus": "org.mpris.MediaPlayer2.DeaDBeeF",
+            "suffix": "deadbeef", "identity": "DeaDBeeF",
+            "status": "Playing", "position_us": 1234,
+            "meta": {
+                "xesam:url": "file:///tmp/album.flac",
+                "xesam:title": "Happy Ending",
+                "mpris:length": 255026768,
+                "xesam:trackNumber": 10,
+            },
+        })
+        self.assertEqual(info["track_number"], 10)
+        self.assertEqual(info["kind"], "file")
+
     def test_ffprobe_tags_duration_and_audio_properties_are_used(self):
         result = subprocess.CompletedProcess([], 0, json.dumps({
             "format": {"duration": "2.5", "bit_rate": "1411200", "tags": {
