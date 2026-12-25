@@ -312,7 +312,7 @@ def guess_url_mime(url: str) -> str:
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -363,9 +363,12 @@ DISCOVERY_RETRY_INTERVALS = (2.0, 5.0, 10.0, 30.0, 60.0)
 
 STARTUP_DELAYS = (0.0, 3.0, 5.0, 10.0, 20.0, 30.0)
 APP_ICON_NAME = "bitperfect-dlna-app"
-APP_ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
+APP_ICON_SIZES = (16, 22, 24, 32, 48, 64, 128, 256, 512)
+TRAY_ICON_STATES = ("idle", "connecting", "casting", "paused", "error")
+TRAY_ICON_SIZES = (16, 22, 24, 32, 48, 64)
 ICON_DIR = Path(__file__).resolve().parent / "icons"
 ICON_THEME_DIR = ICON_DIR / "hicolor"
+TRAY_ICON_DIR = ICON_DIR / "tray"
 
 
 # ── Settings ──────────────────────────────────────────────────────────────────
@@ -3210,33 +3213,90 @@ def _app_icon_file(pixels: int = max(APP_ICON_SIZES)) -> Path:
     )
 
 
+def _app_icon_vector_file() -> Path:
+    return ICON_THEME_DIR / "scalable" / "apps" / f"{APP_ICON_NAME}.svg"
+
+
+def _tray_icon_name(state: str) -> str:
+    if state not in TRAY_ICON_STATES:
+        state = "idle"
+    return f"bitperfect-dlna-{state}-symbolic"
+
+
+def _tray_icon_symbolic_file(state: str) -> Path:
+    return (
+        ICON_THEME_DIR
+        / "symbolic"
+        / "apps"
+        / f"{_tray_icon_name(state)}.svg"
+    )
+
+
+def _tray_icon_png_file(
+    state: str,
+    pixels: int = max(TRAY_ICON_SIZES),
+    dark_panel: bool = True,
+) -> Path:
+    if state not in TRAY_ICON_STATES:
+        state = "idle"
+    panel_dir = "for-dark-panel" if dark_panel else "for-light-panel"
+    return TRAY_ICON_DIR / panel_dir / str(pixels) / f"bitperfect-dlna-{state}.png"
+
+
+def _tray_state_icon(state: UiState) -> str:
+    """Map engine/UI state to one of the packaged tray icon states."""
+    status = (state.status or "").strip().lower()
+    if status.startswith(("cast failed", "error", "renderer unavailable")):
+        return "error"
+    if state.manual_paused or "paused" in status:
+        return "paused"
+    if status.startswith((
+        "starting", "waiting for renderer", "renderer busy", "renderer not found",
+    )):
+        return "connecting"
+    if state.manual_playing or status.startswith((
+        "playing on renderer", "direct playback", "bit-perfect", "system audio",
+        "external cast active",
+    )):
+        return "casting"
+    if state.searching:
+        return "connecting"
+    return "idle"
+
+
+def _install_icon_asset(src: Path, dst: Path) -> bool:
+    if not src.is_file():
+        return False
+    try:
+        content = src.read_bytes()
+        if not dst.exists() or dst.read_bytes() != content:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def install_user_icons() -> None:
-    """Install the bundled app icon into the user hicolor theme for hosts that
-    resolve icons by name (XApp/Cinnamon)."""
+    """Install the bundled app and symbolic tray icons into the user hicolor
+    theme for hosts that resolve icons by name (XApp/Cinnamon, AppIndicator)."""
     data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))
     hicolor_dir = data_home / "icons" / "hicolor"
     changed = False
     for pixels in APP_ICON_SIZES:
         src = _app_icon_file(pixels)
-        if not src.is_file():
-            continue
-        apps_dir = hicolor_dir / f"{pixels}x{pixels}" / "apps"
-        dst = apps_dir / src.name
-        try:
-            content = src.read_bytes()
-            if not dst.exists() or dst.read_bytes() != content:
-                apps_dir.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(content)
-                changed = True
-        except Exception:
-            pass
-    stale_svg = hicolor_dir / "scalable" / "apps" / f"{APP_ICON_NAME}.svg"
-    if stale_svg.exists():
-        try:
-            stale_svg.unlink()
-            changed = True
-        except Exception:
-            pass
+        dst = hicolor_dir / f"{pixels}x{pixels}" / "apps" / src.name
+        changed |= _install_icon_asset(src, dst)
+    vector = _app_icon_vector_file()
+    changed |= _install_icon_asset(
+        vector, hicolor_dir / "scalable" / "apps" / vector.name
+    )
+    for state in TRAY_ICON_STATES:
+        src = _tray_icon_symbolic_file(state)
+        changed |= _install_icon_asset(
+            src, hicolor_dir / "symbolic" / "apps" / src.name
+        )
     if changed and shutil.which("gtk-update-icon-cache"):
         try:
             subprocess.run(
@@ -3248,8 +3308,33 @@ def install_user_icons() -> None:
             pass
 
 
-def _load_tray_pixbuf():
-    for pixels in (64, 48, 32, max(APP_ICON_SIZES)):
+def _panel_prefers_dark() -> bool:
+    try:
+        settings = Gtk.Settings.get_default()
+        if settings is not None:
+            if settings.get_property("gtk-application-prefer-dark-theme"):
+                return True
+            theme_name = str(settings.get_property("gtk-theme-name") or "").lower()
+            if "dark" in theme_name:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _load_tray_pixbuf(
+    state: str = "idle",
+    dark_panel: Optional[bool] = None,
+) -> Optional[GdkPixbuf.Pixbuf]:
+    if dark_panel is None:
+        dark_panel = _panel_prefers_dark()
+    for pixels in (64, 48, 32, 24, 22, 16):
+        path = _tray_icon_png_file(state, pixels, dark_panel)
+        try:
+            return GdkPixbuf.Pixbuf.new_from_file_at_size(str(path), 24, 24)
+        except Exception:
+            continue
+    for pixels in (64, 48, 32, 24):
         path = _app_icon_file(pixels)
         try:
             return GdkPixbuf.Pixbuf.new_from_file_at_size(str(path), 24, 24)
@@ -3259,6 +3344,23 @@ def _load_tray_pixbuf():
         return Gtk.IconTheme.get_default().load_icon(APP_ICON_NAME, 24, 0)
     except Exception:
         return None
+
+
+def _add_unix_signal(signum: int, callback) -> int:
+    """Register a GLib Unix signal handler across GLib/PyGObject versions.
+
+    GLib 2.80 exposes the binding as GLibUnix.signal_add_full while newer
+    releases also provide GLibUnix.signal_add; GLib.unix_signal_add remains
+    available on all GLib 2.x releases.
+    """
+    add = getattr(GLibUnix, "signal_add", None)
+    if add is None:
+        add = getattr(GLibUnix, "signal_add_full", None)
+    if add is None:
+        add = getattr(GLib, "unix_signal_add", None)
+    if add is None:
+        raise AttributeError("No GLib Unix signal handler binding available")
+    return add(GLib.PRIORITY_DEFAULT, signum, callback)
 
 
 def _is_wayland_display() -> bool:
@@ -3432,11 +3534,12 @@ class TrayApp:
         self._pending_control_visibility: Optional[Tuple[bool, bool, bool, bool]] = None
         self._tooltip = ""
         self._pause_icon = "media-playback-pause"
+        self._tray_icon_state = "idle"
         self._wayland_backend = _is_wayland_display()
 
         self.indicator = AyatanaAppIndicator3.Indicator.new(
             APP_ID,
-            APP_ICON_NAME,
+            _tray_icon_name("idle"),
             AyatanaAppIndicator3.IndicatorCategory.APPLICATION_STATUS,
         )
         try:
@@ -3776,7 +3879,7 @@ class TrayApp:
         if XApp is not None and not self._wayland_backend:
             try:
                 self.xapp_icon = XApp.StatusIcon.new_with_name(APP_ID)
-                self.xapp_icon.set_icon_name(APP_ICON_NAME)
+                self.xapp_icon.set_icon_name(_tray_icon_name("idle"))
                 self.xapp_icon.set_tooltip_text(APP_NAME)
                 self.xapp_icon.set_primary_menu(self.control_menu)
                 self.xapp_icon.set_secondary_menu(self.menu)
@@ -3814,19 +3917,19 @@ class TrayApp:
             # left click can open the compact controls while right click opens
             # the full menu. Otherwise fall back to AppIndicator.
             self.status_icon = Gtk.StatusIcon()
-            pixbuf = _load_tray_pixbuf()
+            pixbuf = _load_tray_pixbuf(self._tray_icon_state)
             if pixbuf is not None:
                 self.status_icon.set_from_pixbuf(pixbuf)
             else:
-                self.status_icon.set_from_icon_name(APP_ICON_NAME)
+                self.status_icon.set_from_icon_name(_tray_icon_name(self._tray_icon_state))
             self.status_icon.set_tooltip_text(APP_NAME)
             self.status_icon.connect("activate", self._on_status_activate)
             self.status_icon.connect("popup-menu", self._on_status_popup_menu)
             self.status_icon.set_visible(True)
             GLib.timeout_add(250, self._poll_tray_backend)
 
-        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._signal_quit)
-        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._signal_quit)
+        _add_unix_signal(signal.SIGINT, self._signal_quit)
+        _add_unix_signal(signal.SIGTERM, self._signal_quit)
 
     def _poll_tray_backend(self) -> bool:
         if self._quitting:
@@ -4019,6 +4122,37 @@ class TrayApp:
             self._apply_control_visibility(visibility)
         return False
 
+    def _apply_tray_state_icon(self, state: UiState) -> None:
+        icon_state = _tray_state_icon(state)
+        if icon_state == self._tray_icon_state:
+            return
+        self._tray_icon_state = icon_state
+        icon_name = _tray_icon_name(icon_state)
+        try:
+            self.indicator.set_icon_full(
+                icon_name, f"{APP_NAME} — {icon_state} tray icon"
+            )
+        except Exception as exc:
+            LOG.debug("Could not set AppIndicator state icon: %s", exc)
+            try:
+                self.indicator.set_icon(icon_name)
+            except Exception:
+                pass
+        if self.xapp_icon is not None:
+            try:
+                self.xapp_icon.set_icon_name(icon_name)
+            except Exception as exc:
+                LOG.debug("Could not set XApp state icon: %s", exc)
+        if self.status_icon is not None:
+            try:
+                pixbuf = _load_tray_pixbuf(icon_state)
+                if pixbuf is not None:
+                    self.status_icon.set_from_pixbuf(pixbuf)
+                else:
+                    self.status_icon.set_from_icon_name(icon_name)
+            except Exception as exc:
+                LOG.debug("Could not set status icon: %s", exc)
+
     def _apply_state(self, state: UiState) -> bool:
         previous = self._state
         if self._quitting or state == previous:
@@ -4113,6 +4247,7 @@ class TrayApp:
                     self.status_icon.set_tooltip_text(tooltip)
             if changed("status", "manual_paused"):
                 self.indicator.set_title(f"{APP_NAME} — {status}")
+            self._apply_tray_state_icon(state)
             self._state = state
         finally:
             self._updating = False

@@ -92,10 +92,12 @@ unifies the player bridges, direct file casting and system-audio fallback:
 * **System integration** submenu: toggle **Desktop notifications** (renderer
   connected/disconnected, manual cast started), **Restore previous output on
   quit**, and choose a **Startup delay** (0–30 s, useful for autostart before
-  the network/PulseAudio is ready). The tray always uses the bundled
-  Bitperfect DLNA app icon (`icons/hicolor/256x256/apps/bitperfect-dlna-app.png`,
-  installed in standard 16–256 px hicolor sizes with tighter padding in
-  16–48 px tray and menu variants).
+  the network/PulseAudio is ready). The app launcher uses the bundled
+  Bitperfect DLNA icon (`icons/hicolor/512x512/apps/bitperfect-dlna-app.png`,
+  installed as 16–512 px PNGs plus a scalable SVG), and the tray icon
+  reflects the current state (idle, connecting, casting, paused, error)
+  using the bundled symbolic icons, with fixed-colour light/dark panel
+  variants for legacy status-icon trays.
 * **Mode → Bit-perfect only**: only MPRIS players and manual file casts.
 * **Mode → System audio only**: everything through the PulseAudio sink.
 * **Cast** submenu: **Cast audio files…** (one or more files, queued
@@ -194,16 +196,16 @@ make deb
 # or: ./packaging/build-deb.sh
 ```
 
-The package is written to `dist/bitperfect-dlna_1.0.5_all.deb` and declares
+The package is written to `dist/bitperfect-dlna_1.0.6_all.deb` and declares
 the runtime dependencies listed under Requirements, including `gir1.2-xapp-1.0`,
 `pulseaudio-utils`, `ffmpeg`, and `libnotify-bin`. Install it with:
 
 ```bash
-sudo apt install ./dist/bitperfect-dlna_1.0.5_all.deb
+sudo apt install ./dist/bitperfect-dlna_1.0.6_all.deb
 ```
 
 GitHub Actions runs the regression tests, validates packaging files, builds
-the `.deb`, and uploads it as the `bitperfect-dlna_1.0.5_all` workflow artifact.
+the `.deb`, and uploads it as the `bitperfect-dlna_1.0.6_all` workflow artifact.
 
 Installed commands:
 

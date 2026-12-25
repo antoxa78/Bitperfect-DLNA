@@ -37,14 +37,16 @@ for file in bitperfect_dlna.py dlna_cast_file.py dlna_cast_state.py \
             dlna_pulse_cast.py; do
     install -m 0644 "$file" "$APP_DIR/$file"
 done
+cp -R icons/hicolor icons/tray "$APP_DIR/icons/"
+chmod -R u=rwX,go=rX "$APP_DIR/icons"
 for size_dir in icons/hicolor/*; do
-    [[ -d "$size_dir" ]] || continue
+    [[ -d "$size_dir/apps" ]] || continue
     size="${size_dir##*/}"
-    install -d -m 0755 \
-        "$APP_DIR/icons/hicolor/$size/apps" \
-        "$STAGE/usr/share/icons/hicolor/$size/apps"
-    install -m 0644 "$size_dir/apps/"*.png "$APP_DIR/icons/hicolor/$size/apps/"
-    install -m 0644 "$size_dir/apps/"*.png "$STAGE/usr/share/icons/hicolor/$size/apps/"
+    install -d -m 0755 "$STAGE/usr/share/icons/hicolor/$size/apps"
+    for icon_file in "$size_dir/apps/"*; do
+        [[ -f "$icon_file" ]] || continue
+        install -m 0644 "$icon_file" "$STAGE/usr/share/icons/hicolor/$size/apps/"
+    done
 done
 install -m 0644 debian/bitperfect-dlna.desktop "$STAGE/usr/share/applications/"
 install -m 0644 debian/bitperfect-dlna.1 "$STAGE/usr/share/man/man1/"

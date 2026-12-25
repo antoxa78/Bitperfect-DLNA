@@ -2,6 +2,7 @@ import copy
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1153,7 +1154,7 @@ class LoggingTests(unittest.TestCase):
 
 
 class TrayIconTests(unittest.TestCase):
-    def test_only_default_app_tray_icons_are_bundled(self):
+    def test_app_and_tray_icon_sets_are_bundled(self):
         icon_name = app.APP_ICON_NAME
         expected = []
         for pixels in app.APP_ICON_SIZES:
@@ -1162,17 +1163,36 @@ class TrayIconTests(unittest.TestCase):
             pixbuf = app.GdkPixbuf.Pixbuf.new_from_file(str(icon_path))
             self.assertEqual((pixbuf.get_width(), pixbuf.get_height()), (pixels, pixels))
             expected.append(icon_path.relative_to(app.ICON_DIR).as_posix())
+        vector = app._app_icon_vector_file()
+        self.assertTrue(vector.is_file(), vector)
+        self.assertIn("<svg", vector.read_text(encoding="utf-8"))
+        expected.append(vector.relative_to(app.ICON_DIR).as_posix())
+        for state in app.TRAY_ICON_STATES:
+            symbolic = app._tray_icon_symbolic_file(state)
+            self.assertTrue(symbolic.is_file(), symbolic)
+            self.assertIn("<svg", symbolic.read_text(encoding="utf-8"))
+            expected.append(symbolic.relative_to(app.ICON_DIR).as_posix())
+            for dark_panel in (False, True):
+                for pixels in app.TRAY_ICON_SIZES:
+                    png_path = app._tray_icon_png_file(state, pixels, dark_panel)
+                    self.assertTrue(png_path.is_file(), png_path)
+                    pixbuf = app.GdkPixbuf.Pixbuf.new_from_file(str(png_path))
+                    self.assertEqual(
+                        (pixbuf.get_width(), pixbuf.get_height()), (pixels, pixels)
+                    )
+                    expected.append(png_path.relative_to(app.ICON_DIR).as_posix())
         bundled = sorted(
             path.relative_to(app.ICON_DIR).as_posix()
             for path in app.ICON_DIR.rglob("*")
             if path.is_file()
         )
         self.assertEqual(bundled, sorted(expected))
-        self.assertEqual(list(app.ICON_DIR.rglob("*.svg")), [])
         desktop_entry = (app.ICON_DIR.parent / "debian" / "bitperfect-dlna.desktop").read_text()
         self.assertIn(f"Icon={icon_name}", desktop_entry)
 
-        largest = app.GdkPixbuf.Pixbuf.new_from_file(str(app._app_icon_file(256)))
+        largest = app.GdkPixbuf.Pixbuf.new_from_file(
+            str(app._app_icon_file(max(app.APP_ICON_SIZES)))
+        )
         self.assertTrue(largest.get_has_alpha())
         pixels = largest.get_pixels()
         channels = largest.get_n_channels()
@@ -1187,7 +1207,36 @@ class TrayIconTests(unittest.TestCase):
         self.assertEqual(max(alphas), 255)
         self.assertGreater(sum(1 for alpha in alphas if alpha >= 200), 2000)
 
-    def test_install_user_icons_installs_png_sizes_and_removes_stale_svg(self):
+    def test_tray_state_icon_mapping(self):
+        base = app.UiState(
+            mode="auto", use_default_sink=True, renderer="Living room", status="Idle",
+        )
+        cases = (
+            ("idle", base),
+            ("connecting", replace(base, status="Starting…")),
+            ("connecting", replace(base, status="Waiting for renderer…")),
+            ("connecting", replace(base, status="Renderer busy — retrying…")),
+            ("connecting", replace(base, status="Renderer not found — retrying…")),
+            ("connecting", replace(base, searching=True)),
+            ("casting", replace(base, status="Playing on renderer")),
+            ("casting", replace(base, status="Direct playback")),
+            ("casting", replace(base, status="Bit-perfect — VLC")),
+            ("casting", replace(base, status="System audio (compatibility)")),
+            ("casting", replace(base, status="External cast active")),
+            ("paused", replace(base, status="Bit-perfect paused — VLC")),
+            ("paused", replace(
+                base, status="Direct playback", manual_active=True,
+                manual_playing=True, manual_paused=True,
+            )),
+            ("error", replace(base, status="Cast failed: renderer refused")),
+            ("error", replace(base, status="Error — retrying…")),
+            ("error", replace(base, status="Renderer unavailable — retrying…")),
+        )
+        for expected, state in cases:
+            with self.subTest(expected=expected, status=state.status, searching=state.searching):
+                self.assertEqual(app._tray_state_icon(state), expected)
+
+    def test_install_user_icons_installs_app_and_symbolic_icons(self):
         with tempfile.TemporaryDirectory() as tmp:
             hicolor = Path(tmp) / "icons" / "hicolor"
             stale_svg = hicolor / "scalable" / "apps" / f"{app.APP_ICON_NAME}.svg"
@@ -1204,7 +1253,12 @@ class TrayIconTests(unittest.TestCase):
                 self.assertEqual(
                     installed.read_bytes(), app._app_icon_file(pixels).read_bytes()
                 )
-            self.assertFalse(stale_svg.exists())
+            vector = app._app_icon_vector_file()
+            self.assertEqual(stale_svg.read_bytes(), vector.read_bytes())
+            for state in app.TRAY_ICON_STATES:
+                symbolic = app._tray_icon_symbolic_file(state)
+                installed = hicolor / "symbolic" / "apps" / symbolic.name
+                self.assertEqual(installed.read_bytes(), symbolic.read_bytes())
 
     def test_legacy_tray_icon_setting_is_removed_on_load(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1563,6 +1617,46 @@ class RendererMenuTests(unittest.TestCase):
         self.tray.engine.select_renderer.assert_not_called()
 
 
+class UnixSignalTests(unittest.TestCase):
+    def test_supports_glib_280_signal_add_full(self):
+        callback = Mock()
+        fake_add = Mock(return_value=11)
+        fake_unix = type("GLibUnix280", (), {"signal_add_full": fake_add})()
+        with patch.object(app, "GLibUnix", fake_unix):
+            self.assertEqual(app._add_unix_signal(signal.SIGTERM, callback), 11)
+        fake_add.assert_called_once_with(
+            app.GLib.PRIORITY_DEFAULT, signal.SIGTERM, callback
+        )
+
+    def test_prefers_signal_add(self):
+        callback = Mock()
+        fake_add = Mock(return_value=12)
+        fake_add_full = Mock()
+        fake_unix = type("GLibUnixNew", (), {
+            "signal_add": fake_add,
+            "signal_add_full": fake_add_full,
+        })()
+        with patch.object(app, "GLibUnix", fake_unix):
+            self.assertEqual(app._add_unix_signal(signal.SIGINT, callback), 12)
+        fake_add.assert_called_once_with(
+            app.GLib.PRIORITY_DEFAULT, signal.SIGINT, callback
+        )
+        fake_add_full.assert_not_called()
+
+    def test_falls_back_to_glib_unix_signal_add(self):
+        callback = Mock()
+        priority = app.GLib.PRIORITY_DEFAULT
+        fake_add = Mock(return_value=13)
+        fake_glib = type("GLib280", (), {
+            "PRIORITY_DEFAULT": priority,
+            "unix_signal_add": fake_add,
+        })()
+        with patch.object(app, "GLibUnix", object()), \
+                patch.object(app, "GLib", fake_glib):
+            self.assertEqual(app._add_unix_signal(signal.SIGINT, callback), 13)
+        fake_add.assert_called_once_with(priority, signal.SIGINT, callback)
+
+
 class TrayUiTests(unittest.TestCase):
     @staticmethod
     def label_text(item):
@@ -1589,11 +1683,13 @@ class TrayUiTests(unittest.TestCase):
 
     def setUp(self):
         # Real menu widgets with isolated tray backends and no running engine.
+        patcher = patch.object(app, "_add_unix_signal")
+        self.add_unix_signal = patcher.start()
+        self.addCleanup(patcher.stop)
         for patcher in (
             patch.object(app, "Engine"),
             patch.object(app, "XApp"),
             patch.object(app.AyatanaAppIndicator3.Indicator, "new"),
-            patch.object(app.GLibUnix, "signal_add"),
             patch.object(app, "autostart_enabled", return_value=False),
         ):
             patcher.start()
@@ -1606,6 +1702,15 @@ class TrayUiTests(unittest.TestCase):
             mode="auto", use_default_sink=True, renderer="Living room",
             status="Idle", renderer_location="http://renderer.test",
             renderers=(("Living room", "http://renderer.test"),),
+        )
+
+    def test_tray_registers_sigint_and_sigterm_handlers(self):
+        self.assertEqual(
+            [(call.args[0], call.args[1]) for call in self.add_unix_signal.call_args_list],
+            [
+                (signal.SIGINT, self.tray._signal_quit),
+                (signal.SIGTERM, self.tray._signal_quit),
+            ],
         )
 
     def test_state_burst_applies_only_latest_snapshot(self):
@@ -1640,6 +1745,60 @@ class TrayUiTests(unittest.TestCase):
         self.tray._apply_state(self.state)
         changed.assert_not_called()
         self.tray.indicator.set_title.assert_not_called()
+
+    def test_tray_icon_tracks_engine_state(self):
+        self.tray.status_icon = Mock()
+        self.tray.xapp_icon = Mock()
+        self.tray.indicator.reset_mock()
+        self.tray._apply_state(self.state)
+        self.tray.indicator.set_icon_full.assert_not_called()
+        self.tray.xapp_icon.set_icon_name.assert_not_called()
+        self.tray.status_icon.set_from_pixbuf.assert_not_called()
+
+        self.tray._apply_state(replace(self.state, status="Playing on renderer"))
+        self.tray.indicator.set_icon_full.assert_called_once_with(
+            "bitperfect-dlna-casting-symbolic",
+            f"{app.APP_NAME} — casting tray icon",
+        )
+        self.tray.xapp_icon.set_icon_name.assert_called_once_with(
+            "bitperfect-dlna-casting-symbolic"
+        )
+        self.tray.status_icon.set_from_pixbuf.assert_called_once()
+
+        self.tray.indicator.set_icon_full.reset_mock()
+        self.tray.xapp_icon.set_icon_name.reset_mock()
+        self.tray._apply_state(replace(
+            self.state, status="Playing on renderer", detail="Track 2",
+        ))
+        self.tray.indicator.set_icon_full.assert_not_called()
+        self.tray.xapp_icon.set_icon_name.assert_not_called()
+
+        self.tray._apply_state(replace(
+            self.state, status="Bit-perfect paused — VLC", manual_paused=True,
+        ))
+        self.tray.indicator.set_icon_full.assert_called_once_with(
+            "bitperfect-dlna-paused-symbolic",
+            f"{app.APP_NAME} — paused tray icon",
+        )
+        self.tray.xapp_icon.set_icon_name.assert_called_once_with(
+            "bitperfect-dlna-paused-symbolic"
+        )
+
+        self.tray.indicator.set_icon_full.reset_mock()
+        self.tray._apply_state(replace(self.state, status="Cast failed: boom"))
+        self.tray.indicator.set_icon_full.assert_called_once_with(
+            "bitperfect-dlna-error-symbolic",
+            f"{app.APP_NAME} — error tray icon",
+        )
+
+    def test_legacy_tray_pixbuf_uses_panel_colour_variant(self):
+        light = app._load_tray_pixbuf("casting", dark_panel=False)
+        dark = app._load_tray_pixbuf("casting", dark_panel=True)
+        self.assertIsNotNone(light)
+        self.assertIsNotNone(dark)
+        self.assertEqual((light.get_width(), light.get_height()), (24, 24))
+        self.assertEqual((dark.get_width(), dark.get_height()), (24, 24))
+        self.assertNotEqual(light.get_pixels(), dark.get_pixels())
 
     def test_playback_controls_are_hidden_when_unavailable(self):
         self.tray._apply_state(self.state)
