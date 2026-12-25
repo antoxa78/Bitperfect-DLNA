@@ -312,7 +312,7 @@ def guess_url_mime(url: str) -> str:
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -1643,6 +1643,27 @@ class Engine:
         uri = html.unescape(uri_match.group(1)) if uri_match else ""
         return state, uri
 
+    def _renderer_external_playback(
+        self, renderer: core.Renderer,
+        state: Optional[str] = None, uri: Optional[str] = None,
+    ) -> bool:
+        """True when the renderer is playing content we did not cast.
+
+        Loading a local file (or another controller's cast) directly on the
+        player changes CurrentURI away from our cast. Yielding instead of
+        restoring keeps the user's local playback from being interrupted."""
+        if state is None or uri is None:
+            state, uri = self._state_and_uri(renderer)
+        if state not in ("PLAYING", "PAUSED_PLAYBACK") or not uri:
+            return False
+        own = {
+            url for url in (self.manual_url, self.mpris_url, self.compat_url)
+            if url
+        }
+        if self.manual_next and self.manual_next.get("url"):
+            own.add(self.manual_next["url"])
+        return uri not in own
+
     def _ensure_volume(self, renderer: core.Renderer) -> None:
         if not (renderer.rendering_control and renderer.rendering_control_type):
             return
@@ -1958,10 +1979,15 @@ class Engine:
         )
         self._try_seek(renderer, expected_us)
 
-    def _mpris_ensure_playing(self, renderer: core.Renderer, info: dict, meta_key: tuple, position_us: int) -> None:
+    def _mpris_ensure_playing(self, renderer: core.Renderer, info: dict, meta_key: tuple, position_us: int) -> bool:
         metadata = info["metadata"]
         state, uri = self._state_and_uri(renderer)
         now = time.monotonic()
+        if self._renderer_external_playback(renderer, state, uri):
+            LOG.info("Renderer switched to external playback; releasing MPRIS cast %s", info.get("key"))
+            self.mpris_suppressed_key = info.get("key") or self.mpris_key
+            self._release_mpris(renderer, stop=False)
+            return True
         if state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"):
             self.mpris_seen_active = True
         if state in ("STOPPED", "NO_MEDIA_PRESENT"):
@@ -2007,24 +2033,30 @@ class Engine:
                     self.mpris_seek_attempts = 0
             return
         if now < self.mpris_grace_until:
-            return
+            return False
         if state == "UNKNOWN":
             self._mpris_restore(renderer, metadata, position_us)
+        return False
 
-    def _mpris_ensure_paused(self, renderer: core.Renderer, info: dict, meta_key: tuple) -> None:
+    def _mpris_ensure_paused(self, renderer: core.Renderer, info: dict, meta_key: tuple) -> bool:
         metadata = info["metadata"]
         self.mpris_paused_by_source = True
-        state, _uri = self._state_and_uri(renderer)
+        state, uri = self._state_and_uri(renderer)
         now = time.monotonic()
+        if self._renderer_external_playback(renderer, state, uri):
+            LOG.info("Renderer switched to external playback; releasing paused MPRIS cast %s", info.get("key"))
+            self.mpris_suppressed_key = info.get("key") or self.mpris_key
+            self._release_mpris(renderer, stop=False)
+            return True
         if state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"):
             self.mpris_seen_active = True
         if state in ("STOPPED", "NO_MEDIA_PRESENT"):
             if now < self.mpris_grace_until and not self.mpris_seen_active:
-                return
+                return False
             LOG.info("Renderer playback stopped; releasing paused MPRIS cast %s", info.get("key"))
             self.mpris_suppressed_key = info.get("key") or self.mpris_key
             self._release_mpris(renderer, stop=False)
-            return
+            return False
         if meta_key != self.mpris_meta_key and self.mpris_url is not None:
             try:
                 self._call(renderer, "SetNextAVTransportURI", {
@@ -2045,6 +2077,7 @@ class Engine:
                 self._call(renderer, "Pause", {"InstanceID": "0"})
             except Exception:
                 pass
+        return False
 
     def _detect_mpris_seek(self, info: dict) -> Optional[int]:
         if not self.mpris_seekable or info.get("key") != self.mpris_key:
@@ -2115,32 +2148,40 @@ class Engine:
         )
         return True
 
-    def _handle_mpris(self, renderer: core.Renderer, info: dict, action_state: str) -> None:
+    def _handle_mpris(self, renderer: core.Renderer, info: dict, action_state: str) -> bool:
         if info is None or info.get("normalized") is None:
-            return
+            return False
         if action_state == "playing" and info.get("key") == self.mpris_suppressed_key:
-            return
+            return False
         meta_key = (
             info["metadata"].get("title"), info["metadata"].get("artist"),
             info["metadata"].get("album"), info["metadata"].get("length_us"),
         )
         position_us = info.get("position_us", 0)
         seek_pending = self._detect_mpris_seek(info)
+        external = False
         if action_state == "playing":
             if self.mpris_key != info["key"]:
                 if not self._mpris_continue_cue(info, meta_key):
+                    # A new MPRIS key is an explicit source change (another
+                    # file/track chosen on the PC), so it takes the renderer
+                    # back from local playback. The previous cast already
+                    # yielded when the renderer switched to local content.
                     self._mpris_start(renderer, info, position_us)
             else:
-                self._mpris_ensure_playing(renderer, info, meta_key, position_us)
+                external = bool(self._mpris_ensure_playing(
+                    renderer, info, meta_key, position_us
+                ))
             self.mpris_player_bus = info["bus"]
         elif action_state == "paused":
             if self.mpris_key == info["key"]:
-                self._mpris_ensure_paused(renderer, info, meta_key)
+                external = bool(self._mpris_ensure_paused(renderer, info, meta_key))
         if seek_pending is not None and self.mpris_key == info["key"]:
             target_us = self._mpris_seek_target_us(seek_pending)
             self._try_seek(renderer, target_us)
             self.mpris_pending_seek_us = target_us
             self.mpris_seek_attempts = 0
+        return external
 
     # ── External manual cast override (dlna_cast_file.py / fooyin Run) ───
 
@@ -2250,39 +2291,51 @@ class Engine:
             old.shutdown()
         LOG.info("Compatibility stream started (%s %s): %s", codec, bitrate, url)
 
-    def _handle_compat(self, renderer: core.Renderer) -> None:
+    def _handle_compat(self, renderer: core.Renderer) -> bool:
         if self.compat_suppressed:
-            return
+            return False
         if not self.compat_active:
+            if self._renderer_external_playback(renderer):
+                LOG.info("Renderer playing external source; deferring compatibility stream")
+                self.compat_suppressed = True
+                self.compat_suppressed_signature = self.compat_inputs_signature
+                return True
             self._start_compat(renderer)
-            return
+            return False
         state, uri = self._state_and_uri(renderer)
         now = time.monotonic()
         if self.compat_url is None:
-            return
+            return False
+        if self._renderer_external_playback(renderer, state, uri):
+            LOG.info("Renderer switched to external playback; releasing compatibility stream")
+            self.compat_suppressed = True
+            self.compat_suppressed_signature = self.compat_inputs_signature
+            self._release_compat(renderer, stop=False)
+            return True
         if state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"):
             self.compat_seen_active = True
         if state in ("STOPPED", "NO_MEDIA_PRESENT"):
             if now < self.compat_grace_until and not self.compat_seen_active:
-                return
+                return False
             LOG.info("Renderer playback stopped; releasing compatibility stream")
             self.compat_suppressed = True
             self.compat_suppressed_signature = self.compat_inputs_signature
             self._release_compat(renderer, stop=False)
-            return
+            return False
         if uri != self.compat_url and state not in ("TRANSITIONING",):
             self._compat_restore(renderer)
-            return
+            return False
         if state in ("PLAYING", "TRANSITIONING"):
-            return
+            return False
         # A pause initiated on the renderer must be respected; restoring or
         # sending Play here would make the stream start playing again.
         if state == "PAUSED_PLAYBACK":
-            return
+            return False
         if now < self.compat_grace_until:
-            return
+            return False
         if state == "UNKNOWN":
             self._compat_restore(renderer)
+        return False
 
     def _compat_restore(self, renderer: core.Renderer) -> None:
         url = self.compat_url
@@ -2590,9 +2643,9 @@ class Engine:
         tolerance_ms = max(2500, duration_ms // 50)
         return relative_ms >= duration_ms - tolerance_ms
 
-    def _poll_manual(self, renderer: core.Renderer) -> None:
+    def _poll_manual(self, renderer: core.Renderer) -> bool:
         if not self.manual_active:
-            return
+            return False
         with self._lock:
             pause_toggle = self._manual_pause_toggle
             self._manual_pause_toggle = False
@@ -2634,6 +2687,15 @@ class Engine:
                 self.manual_paused = False
             return
         state, uri = self._state_and_uri(renderer)
+        if (self.manual_url is not None
+                and state in ("PLAYING", "PAUSED_PLAYBACK") and uri
+                and uri != self.manual_url
+                and not (self.manual_next is not None and uri == self.manual_next.get("url"))):
+            LOG.info("Renderer switched to external playback; releasing manual cast")
+            self._release_manual(None, stop=False)
+            self.manual_queue = []
+            self.manual_history = []
+            return True
         if (
             self.manual_next is not None
             and uri == self.manual_next["url"]
@@ -2930,13 +2992,18 @@ class Engine:
                 return
 
         if self.manual_active:
+            external = False
             try:
-                self._poll_manual(renderer)
+                external = self._poll_manual(renderer) is True
             except Exception as exc:
                 self._handle_renderer_error(exc)
                 self._publish()
                 return
             self._renderer_failure_since = None
+            if external:
+                self._set_ui("Playing on renderer")
+                self._publish()
+                return
             if self.manual_active:
                 detail = self.manual_title
                 if self.manual_queue:
@@ -3037,8 +3104,9 @@ class Engine:
             if action in ("mpris_playing", "mpris_paused"):
                 if self.compat_active:
                     self._release_compat(renderer, stop=False)
+                external = False
                 if selected is not None:
-                    self._handle_mpris(renderer, selected, mstate or "")
+                    external = self._handle_mpris(renderer, selected, mstate or "") is True
                     metadata = selected["metadata"]
                     title = metadata.get("title") or ""
                     artist = metadata.get("artist") or ""
@@ -3048,7 +3116,9 @@ class Engine:
                         detail = f"{title} — {artist}"
                     elif not detail:
                         detail = selected.get("suffix", "")
-                    if (action == "mpris_playing"
+                    if external:
+                        self._set_ui("Playing on renderer")
+                    elif (action == "mpris_playing"
                             and selected.get("key") == self.mpris_suppressed_key):
                         self._set_ui("Idle")
                     elif action == "mpris_paused":
@@ -3060,8 +3130,10 @@ class Engine:
             elif action == "system":
                 if self.mpris_key is not None:
                     self._release_mpris(renderer, stop=False)
-                self._handle_compat(renderer)
-                if self.compat_suppressed:
+                external = self._handle_compat(renderer) is True
+                if external:
+                    self._set_ui("Playing on renderer")
+                elif self.compat_suppressed:
                     self._set_ui("Idle")
                 else:
                     self._set_ui("System audio (compatibility)", "not bit-perfect")

@@ -750,6 +750,92 @@ FILE "album.flac" WAVE
         self.engine._publish()
         self.assertEqual(self.states[-1].audio_properties, "Opus · 48 kHz · 192 kbps")
 
+    def test_mpris_cast_yields_when_renderer_switches_to_local_file(self):
+        device = renderer()
+        url = "https://radio.test/stream"
+        info = {
+            "kind": "url", "source": url, "key": f"url:{url}",
+            "suffix": "rustradio",
+            "bus": "org.mpris.MediaPlayer2.rustradio",
+            "identity": "Rust Radio", "status": "Playing",
+            "normalized": ("url", url), "trackid": "",
+            "metadata": {
+                "title": "Station", "artist": "", "album": "", "length_us": 0,
+            },
+        }
+        meta_key = ("Station", "", "", 0)
+        self.engine.mpris_key = info["key"]
+        self.engine.mpris_url = url
+        self.engine.mpris_mime = "audio/mpeg"
+        self.engine.mpris_meta_key = meta_key
+        self.engine.mpris_seen_active = True
+        self.engine._state_and_uri = Mock(return_value=(
+            "PLAYING", "file:///storage/emulated/0/Music/local.flac",
+        ))
+        self.engine._call = Mock()
+        self.engine._handle_mpris(device, info, "playing")
+        self.engine._call.assert_not_called()
+        self.assertIsNone(self.engine.mpris_key)
+        self.assertEqual(self.engine.mpris_suppressed_key, info["key"])
+        # An explicit new MPRIS source/track from the PC must be able to take
+        # the renderer back from local playback.
+        next_info = dict(info)
+        next_info["key"] = "url:https://radio.test/next"
+        next_info["source"] = "https://radio.test/next"
+        next_info["normalized"] = ("url", next_info["source"])
+        self.engine._mpris_start = Mock()
+        self.engine._handle_mpris(device, next_info, "playing")
+        self.engine._mpris_start.assert_called_once_with(device, next_info, 0)
+
+    def test_compat_stream_yields_when_renderer_switches_to_local_file(self):
+        device = renderer()
+        server = Mock()
+        self.engine.compat_active = True
+        self.engine.compat_url = "http://stream.test/stream.flac"
+        self.engine.compat_server = server
+        self.engine.compat_seen_active = True
+        self.engine.compat_grace_until = 0.0
+        self.engine.compat_inputs_signature = ((1, "firefox", "audio"),)
+        self.engine._state_and_uri = Mock(return_value=(
+            "PLAYING", "file:///storage/emulated/0/Music/local.flac",
+        ))
+        self.engine._call = Mock()
+        self.assertTrue(self.engine._handle_compat(device))
+        self.engine._call.assert_not_called()
+        self.assertFalse(self.engine.compat_active)
+        self.assertTrue(self.engine.compat_suppressed)
+        server.shutdown.assert_called_once()
+        # Before starting a new compatibility cast, local renderer playback
+        # is respected too.
+        self.engine.compat_active = False
+        self.engine.compat_suppressed = False
+        self.engine._start_compat = Mock()
+        self.assertTrue(self.engine._handle_compat(device))
+        self.engine._start_compat.assert_not_called()
+        self.engine._call.assert_not_called()
+        self.assertTrue(self.engine.compat_suppressed)
+
+    def test_manual_cast_yields_when_renderer_switches_to_local_file(self):
+        device = renderer()
+        server = Mock()
+        self.engine.manual_active = True
+        self.engine.manual_url = "http://127.0.0.1:20000/track/one.flac"
+        self.engine.manual_source = "/tmp/one.flac"
+        self.engine.manual_server = server
+        self.engine.manual_title = "one.flac"
+        self.engine.manual_queue = ["/tmp/two.flac"]
+        self.engine.manual_history = []
+        self.engine._state_and_uri = Mock(return_value=(
+            "PLAYING", "file:///storage/emulated/0/Music/local.flac",
+        ))
+        self.engine._call = Mock()
+        self.assertTrue(self.engine._poll_manual(device))
+        self.engine._call.assert_not_called()
+        self.assertFalse(self.engine.manual_active)
+        self.assertEqual(self.engine.manual_queue, [])
+        self.assertEqual(self.engine.manual_history, [])
+        server.shutdown.assert_called_once()
+
     def test_renderer_pause_is_not_restored_for_compat_stream(self):
         device = renderer()
         self.engine.compat_active = True
