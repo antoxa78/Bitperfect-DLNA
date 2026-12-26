@@ -1444,6 +1444,323 @@ FILE "album.flac" WAVE
         self.engine._handle_mpris(device, info, "playing")
         self.engine._call.assert_not_called()
 
+    def test_mpris_cast_control_buttons_pause_resume_next_prev_and_stop(self):
+        device = renderer()
+        url = "https://radio.test/stream"
+        bus = "org.mpris.MediaPlayer2.rustradio"
+        info = {
+            "kind": "url", "source": url, "key": f"url:{url}",
+            "suffix": "rustradio", "bus": bus,
+            "identity": "Rust Radio", "status": "Playing",
+            "can_next": True, "can_previous": True,
+            "normalized": ("url", url), "trackid": "",
+            "metadata": {
+                "title": "Station", "artist": "", "album": "", "length_us": 0,
+            },
+        }
+        meta_key = ("Station", "", "", 0)
+        self.engine.renderer = device
+        self.engine._default_initialized = True
+        self.engine._legacy_checked = True
+        self.engine._publish = Mock()
+        self.engine._get_renderer = Mock(return_value=device)
+        self.engine.pulse.ensure_sinks.return_value = {}
+        self.engine.pulse.route_mpris_inputs.return_value = []
+        self.engine.pulse.compat_inputs.return_value = []
+        self.engine.monitor.poll.return_value = [{
+            "suffix": "rustradio", "identity": "Rust Radio",
+        }]
+        self.engine._parse_player = Mock(return_value=info)
+        self.engine.mpris_key = info["key"]
+        self.engine.mpris_url = url
+        self.engine.mpris_mime = "audio/mpeg"
+        self.engine.mpris_meta_key = meta_key
+        self.engine.mpris_seen_active = True
+        self.engine.mpris_grace_until = 0.0
+        self.engine.monitor.command = Mock(return_value=True)
+        self.engine.monitor.set_volume = Mock(return_value=True)
+        self.engine._state_and_uri = Mock(return_value=("PLAYING", url))
+        self.engine._call = Mock(return_value="")
+
+        self.engine._tick()
+        self.assertTrue(self.engine._cast_control_active)
+        self.assertFalse(self.engine._cast_control_paused)
+        self.assertTrue(self.engine._cast_control_has_prev)
+        self.assertTrue(self.engine._cast_control_has_next)
+
+        self.engine.cast_next()
+        self.engine._tick()
+        self.engine.monitor.command.assert_called_with(bus, "Next")
+        self.engine.cast_previous()
+        self.engine._tick()
+        self.engine.monitor.command.assert_called_with(bus, "Previous")
+
+        self.engine.toggle_cast_pause()
+        self.engine._tick()
+        self.engine.monitor.command.assert_called_with(bus, "PlayPause")
+
+        # The source now paused; the renderer is paused and Resume is offered.
+        paused_info = dict(info, status="Paused")
+        self.engine._parse_player = Mock(return_value=paused_info)
+        self.engine._call.reset_mock()
+        self.engine._tick()
+        self.assertEqual(self.engine._call.call_args.args[1], "Pause")
+        self.assertTrue(self.engine._cast_control_active)
+        self.assertTrue(self.engine._cast_control_paused)
+        self.assertIn("Bit-perfect paused", self.engine.status_text)
+
+        self.engine._state_and_uri.return_value = ("PAUSED_PLAYBACK", url)
+        self.engine.monitor.command.reset_mock()
+        self.engine.toggle_cast_pause()
+        self.engine._tick()
+        self.engine.monitor.command.assert_called_with(bus, "Play")
+
+        # Renderer-initiated pause is reflected and Resume plays the renderer.
+        self.engine._parse_player = Mock(return_value=info)
+        self.engine.mpris_paused_by_source = False
+        self.engine._state_and_uri.return_value = ("PAUSED_PLAYBACK", url)
+        self.engine._call.reset_mock()
+        self.engine._tick()
+        self.assertTrue(self.engine.mpris_paused_by_renderer)
+        self.assertTrue(self.engine._cast_control_paused)
+        self.engine.toggle_cast_pause()
+        self.engine._tick()
+        self.assertEqual(self.engine._call.call_args.args[1], "Play")
+        self.assertFalse(self.engine.mpris_paused_by_renderer)
+
+        # Stop cast stops the renderer, restores local MPRIS output and
+        # suppresses the still-playing source until it changes.
+        self.engine._state_and_uri.return_value = ("PLAYING", url)
+        self.engine._call.reset_mock()
+        self.engine.stop_cast()
+        self.engine._tick()
+        self.assertIn("Stop", [c.args[1] for c in self.engine._call.call_args_list])
+        self.assertIsNone(self.engine.mpris_key)
+        self.assertEqual(self.engine.mpris_suppressed_key, info["key"])
+        self.assertFalse(self.engine._cast_control_active)
+        self.assertEqual(self.engine.status_text, "Idle")
+
+    def test_compat_cast_control_buttons_pause_resume_and_stop(self):
+        device = renderer()
+        self.engine.renderer = device
+        self.engine._default_initialized = True
+        self.engine._legacy_checked = True
+        self.engine._publish = Mock()
+        self.engine._get_renderer = Mock(return_value=device)
+        self.engine.pulse.ensure_sinks.return_value = {}
+        self.engine.pulse.route_mpris_inputs.return_value = []
+        self.engine.pulse.compat_inputs.return_value = [
+            {"id": 10, "sink_index": 1, "app": "firefox", "media": "music"},
+        ]
+        self.engine.compat_active = True
+        self.engine.compat_url = "http://stream.test/stream.flac"
+        compat_server = self.engine.compat_server = Mock()
+        self.engine.compat_seen_active = True
+        self.engine.compat_grace_until = 0.0
+        self.engine._state_and_uri = Mock(return_value=("PLAYING", self.engine.compat_url))
+        self.engine._call = Mock()
+
+        self.engine._tick()
+        self.assertTrue(self.engine._cast_control_active)
+        self.assertFalse(self.engine._cast_control_paused)
+        self.assertEqual(self.engine.status_text, "System audio (compatibility)")
+
+        self.engine.toggle_cast_pause()
+        self.engine._tick()
+        self.assertEqual(self.engine._call.call_args.args[1], "Pause")
+        self.assertTrue(self.engine._cast_control_paused)
+        self.assertIn("paused", self.engine.status_text.lower())
+
+        self.engine._state_and_uri.return_value = (
+            "PAUSED_PLAYBACK", self.engine.compat_url,
+        )
+        self.engine._call.reset_mock()
+        self.engine._tick()
+        self.engine._call.assert_not_called()
+        self.assertTrue(self.engine._cast_control_paused)
+
+        self.engine.toggle_cast_pause()
+        self.engine._tick()
+        self.assertEqual(self.engine._call.call_args.args[1], "Play")
+        self.assertFalse(self.engine._cast_control_paused)
+        self.assertFalse(self.engine.compat_paused)
+
+        self.engine._state_and_uri.return_value = (
+            "PLAYING", self.engine.compat_url,
+        )
+        self.engine._call.reset_mock()
+        self.engine.stop_cast()
+        self.engine._tick()
+        self.assertEqual(self.engine._call.call_args.args[1], "Stop")
+        self.assertFalse(self.engine.compat_active)
+        self.assertTrue(self.engine.compat_suppressed)
+        self.assertFalse(self.engine._cast_control_active)
+        self.assertEqual(self.engine.status_text, "Idle")
+        compat_server.shutdown.assert_called_once()
+
+    def test_stop_cast_returns_mpris_source_to_laptop_speakers(self):
+        device = renderer()
+        speaker = "alsa_output.speaker"
+        silent_idx = 11
+        sink_indices = {
+            app.COMPAT_SINK: 10, app.SILENT_SINK: silent_idx, speaker: 12,
+        }
+        inputs = [{
+            "id": 7, "sink_index": silent_idx,
+            "app": "rust-radio", "media": "Station",
+        }]
+        info = {
+            "kind": "url", "source": "https://radio.test/stream",
+            "key": "url:https://radio.test/stream",
+            "suffix": "rustradio", "identity": "Rust Radio",
+            "bus": "org.mpris.MediaPlayer2.rustradio",
+            "status": "Playing", "normalized": ("url", "https://radio.test/stream"),
+            "metadata": {
+                "title": "Station", "artist": "", "album": "", "length_us": 0,
+            },
+        }
+        self.settings["previous_default_sink"] = speaker
+        self.engine.renderer = device
+        self.engine._default_initialized = True
+        self.engine._legacy_checked = True
+        self.engine._publish = Mock()
+        self.engine._get_renderer = Mock(return_value=device)
+        self.engine.pulse.ensure_sinks.return_value = sink_indices
+        self.engine.pulse.route_mpris_inputs.return_value = inputs
+        self.engine.pulse.compat_inputs.return_value = []
+        self.engine.pulse.move_mpris_inputs_to_sink = Mock()
+        self.engine.monitor.poll.return_value = [{
+            "suffix": "rustradio", "identity": "Rust Radio",
+        }]
+        self.engine._parse_player = Mock(return_value=info)
+        self.engine.mpris_key = info["key"]
+        self.engine.mpris_url = info["source"]
+        self.engine.mpris_mime = "audio/mpeg"
+        self.engine.mpris_meta_key = ("Station", "", "", 0)
+        self.engine.mpris_seen_active = True
+        self.engine._state_and_uri = Mock(return_value=("PLAYING", info["source"]))
+        self.engine._call = Mock(return_value="")
+        self.engine.monitor.command = Mock(return_value=True)
+        self.engine.monitor.set_volume = Mock(return_value=True)
+
+        self.engine.stop_cast()
+        self.engine._tick()
+        self.engine.pulse.move_mpris_inputs_to_sink.assert_called_once()
+        args, kwargs = self.engine.pulse.move_mpris_inputs_to_sink.call_args
+        self.assertIn("rustradio", args[0])
+        self.assertEqual(args[1], speaker)
+        self.assertEqual(kwargs["sink_indices"], sink_indices)
+        self.assertEqual(kwargs["inputs"], inputs)
+        self.assertIsNone(self.engine.mpris_key)
+        self.assertEqual(self.engine.status_text, "Idle")
+
+        # The still-playing source stays routed to the laptop sink on later
+        # polls instead of being moved back to the silent cast sink.
+        self.engine.pulse.route_mpris_inputs.reset_mock()
+        self.engine._tick()
+        route_kwargs = self.engine.pulse.route_mpris_inputs.call_args.kwargs
+        self.assertEqual(route_kwargs["local_sink"], speaker)
+        self.assertIn("rustradio", route_kwargs["local_names"])
+        self.assertTrue(self.engine._cast_restart_available)
+
+        # Start cast clears the suppression and casts the source again.
+        self.engine.start_cast()
+        self.engine._tick()
+        self.assertEqual(self.engine.mpris_key, info["key"])
+        self.assertTrue(self.engine._cast_control_active)
+        self.assertFalse(self.engine._cast_restart_available)
+        self.assertEqual(
+            self.engine._call.call_args_list[-2].args[1], "SetAVTransportURI"
+        )
+        self.assertEqual(self.engine._call.call_args_list[-1].args[1], "Play")
+
+    def test_stop_compat_cast_returns_system_audio_to_laptop_speakers(self):
+        device = renderer()
+        speaker = "alsa_output.speaker"
+        sink_indices = {app.COMPAT_SINK: 10, app.SILENT_SINK: 11, speaker: 12}
+        inputs = [{
+            "id": 10, "sink_index": 10,
+            "app": "firefox", "media": "music",
+        }]
+        self.settings["previous_default_sink"] = speaker
+        self.engine.renderer = device
+        self.engine._default_initialized = True
+        self.engine._legacy_checked = True
+        self.engine._publish = Mock()
+        self.engine._get_renderer = Mock(return_value=device)
+        self.engine.pulse.ensure_sinks.return_value = sink_indices
+        self.engine.pulse.route_mpris_inputs.return_value = inputs
+        self.engine.pulse.compat_inputs.return_value = inputs
+        self.engine.pulse.set_default_sink = Mock()
+        self.engine.pulse.move_inputs_off_sinks = Mock()
+        self.engine.compat_active = True
+        self.engine.compat_url = "http://stream.test/stream.flac"
+        server = self.engine.compat_server = Mock()
+        self.engine.compat_seen_active = True
+        self.engine.compat_grace_until = 0.0
+        self.engine._state_and_uri = Mock(return_value=(
+            "PLAYING", self.engine.compat_url,
+        ))
+        self.engine._call = Mock()
+
+        self.engine.stop_cast()
+        self.engine._tick()
+        self.engine.pulse.set_default_sink.assert_called_once_with(speaker)
+        self.engine.pulse.move_inputs_off_sinks.assert_called_once_with(
+            {app.COMPAT_SINK}, speaker,
+            sink_indices=sink_indices, inputs=inputs,
+        )
+        self.assertEqual(self.engine._call.call_args.args[1], "Stop")
+        self.assertFalse(self.engine.compat_active)
+        self.assertEqual(self.engine.status_text, "Idle")
+        server.shutdown.assert_called_once()
+
+        # The Start cast button re-arms system audio casting.
+        self.engine.pulse.get_default_sink.return_value = speaker
+        self.engine.pulse.set_default_sink.reset_mock()
+        self.engine.pulse.move_other_inputs_to_compat.reset_mock()
+        self.engine._start_compat = Mock(side_effect=lambda _renderer: setattr(
+            self.engine, "compat_active", True
+        ))
+        self.engine._state_and_uri.return_value = ("STOPPED", "")
+        self.engine._tick()
+        self.assertTrue(self.engine._cast_restart_available)
+        self.engine.start_cast()
+        self.engine._tick()
+        self.assertFalse(self.engine.compat_stopped)
+        self.engine.pulse.move_other_inputs_to_compat.assert_called_once()
+        self.engine.pulse.set_default_sink.assert_any_call(app.COMPAT_SINK)
+        self.engine._start_compat.assert_called_once_with(device)
+        self.assertTrue(self.engine._cast_control_active)
+        self.assertFalse(self.engine._cast_restart_available)
+
+    def test_manual_control_methods_route_to_manual_requests(self):
+        self.engine.manual_active = True
+        self.engine.toggle_cast_pause()
+        self.engine.cast_next()
+        self.engine.cast_previous()
+        self.engine.stop_cast()
+        self.assertTrue(self.engine._manual_pause_toggle)
+        self.assertTrue(self.engine._manual_next_request)
+        self.assertTrue(self.engine._manual_prev_request)
+        self.assertTrue(self.engine._cancel_manual_request)
+        self.assertFalse(self.engine._cast_pause_toggle)
+        self.assertFalse(self.engine._cast_next_request)
+        self.assertFalse(self.engine._cast_prev_request)
+        self.assertFalse(self.engine._cast_stop_request)
+
+    def test_mpris_command_uses_player_interface(self):
+        monitor = app.MprisMonitor.__new__(app.MprisMonitor)
+        monitor.bus = Mock()
+        self.assertTrue(monitor.command(
+            "org.mpris.MediaPlayer2.rustradio", "Next"
+        ))
+        args = monitor.bus.call_sync.call_args.args
+        self.assertEqual(args[0], "org.mpris.MediaPlayer2.rustradio")
+        self.assertEqual(args[1], app.MPRIS_PATH)
+        self.assertEqual(args[2], app.PLAYER_IFACE)
+        self.assertEqual(args[3], "Next")
+
     def test_renderer_stop_suppresses_mpris_until_track_changes(self):
         device = renderer()
         self.engine.renderer = device
@@ -1764,11 +2081,16 @@ class DiscoveryFallbackTests(unittest.TestCase):
             core._unicast_probe_hosts([("192.0.2.10", 30)]),
             ["192.0.2.9"],
         )
-        # Wider-than-/24 links are probed only on the local /24.
+        # Wider-than-/22 links are probed only on the local /22 block.
         wide = core._unicast_probe_hosts([("10.20.30.40", 16)])
-        self.assertEqual(len(wide), 253)
-        self.assertIn("10.20.30.1", wide)
+        self.assertEqual(len(wide), 1021)
+        self.assertIn("10.20.28.1", wide)
+        self.assertIn("10.20.31.254", wide)
+        self.assertNotIn("10.20.32.1", wide)
         self.assertNotIn("10.20.30.40", wide)
+        medium = core._unicast_probe_hosts([("192.168.0.10", 23)])
+        self.assertEqual(len(medium), 509)
+        self.assertIn("192.168.1.212", medium)
 
     def test_discover_locations_sends_unicast_probes_and_reads_location(self):
         class FakeSocket:
@@ -1810,6 +2132,15 @@ class DiscoveryFallbackTests(unittest.TestCase):
         self.assertIn(("192.0.2.9", 1900), destinations)
         self.assertNotIn(("192.0.2.10", 1900), destinations)
         self.assertNotIn(("192.0.2.11", 1900), destinations)
+        search_targets = {
+            line
+            for data, addr in fake.sent
+            if addr == ("192.0.2.9", 1900)
+            for line in data.decode("ascii").split("\r\n")
+            if line.startswith("ST: ")
+        }
+        self.assertIn("ST: urn:schemas-upnp-org:service:AVTransport:1", search_targets)
+        self.assertIn("ST: urn:lge-com:service:webos-second-screen:1", search_targets)
         self.assertTrue(fake.closed)
 
     def test_discover_renderers_falls_back_to_http_probe(self):
@@ -1819,7 +2150,8 @@ class DiscoveryFallbackTests(unittest.TestCase):
                     core, "_probe_http_renderer_locations",
                     return_value=[device.location],
                 ) as probe, \
-                patch.object(core, "fetch_renderer", return_value=device) as fetch:
+                patch.object(core, "_probe_lg_renderer_locations", return_value=[]), \
+                patch.object(core, "fetch_renderers", return_value=[device]) as fetch:
             self.assertEqual(
                 core.discover_renderers(timeout=0.01, fetch_timeout=1),
                 [device],
@@ -1827,17 +2159,120 @@ class DiscoveryFallbackTests(unittest.TestCase):
         probe.assert_called_once_with(timeout=0.2)
         fetch.assert_called_once_with(device.location, 1)
 
-    def test_ssdp_renderer_does_not_need_http_probe(self):
-        device = renderer()
-        with patch.object(core, "discover_locations", return_value=[device.location]), \
-                patch.object(core, "fetch_renderer", return_value=device), \
-                patch.object(core, "_probe_http_renderer_locations") as probe:
-            self.assertEqual(core.discover_renderers(timeout=0.01), [device])
-        probe.assert_not_called()
+    def test_discover_renderers_merges_http_and_ssdp_results(self):
+        ssdp_device = replace(
+            renderer("http://192.0.2.10:8008/device.xml", "uuid:ssdp"),
+            friendly_name="SSDP renderer",
+        )
+        http_device = replace(
+            renderer("http://192.0.2.50:49494/device.xml", "uuid:http"),
+            friendly_name="HTTP renderer",
+        )
+
+        def fetch(location, _timeout):
+            if location == ssdp_device.location:
+                return [ssdp_device]
+            if location == http_device.location:
+                return [http_device]
+            raise AssertionError(location)
+
+        with patch.object(
+                core, "discover_locations", return_value=[ssdp_device.location]), \
+                patch.object(
+                    core, "_probe_http_renderer_locations",
+                    return_value=[http_device.location],
+                ) as probe, \
+                patch.object(core, "_probe_lg_renderer_locations", return_value=[]), \
+                patch.object(core, "fetch_renderers", side_effect=fetch):
+            found = core.discover_renderers(timeout=0.01, fetch_timeout=1)
+        probe.assert_called_once_with(timeout=0.2)
+        self.assertEqual(
+            [r.udn for r in found], ["uuid:http", "uuid:ssdp"]
+        )
+
+    def test_discover_renderers_merges_lg_random_port_probe(self):
+        lg = replace(
+            renderer("http://192.0.2.80:41123/", "uuid:lg"),
+            friendly_name="LG webOS TV",
+        )
+        with patch.object(core, "discover_locations", return_value=[]), \
+                patch.object(core, "_probe_http_renderer_locations", return_value=[]), \
+                patch.object(
+                    core, "_probe_lg_renderer_locations",
+                    return_value=[lg.location],
+                ) as lg_probe, \
+                patch.object(core, "fetch_renderers", return_value=[lg]):
+            found = core.discover_renderers(timeout=0.01, fetch_timeout=1)
+        self.assertEqual([r.udn for r in found], ["uuid:lg"])
+        lg_probe.assert_called_once_with(skip_hosts=set())
+
+    def test_lg_probe_runs_when_ssdp_only_returns_basic_device(self):
+        basic = "http://192.0.2.80:1088/"
+        lg = replace(
+            renderer("http://192.0.2.80:41123/", "uuid:lg"),
+            friendly_name="LG webOS TV",
+        )
+
+        def fetch(location, _timeout):
+            if location == basic:
+                raise RuntimeError(f"{location}: not a MediaRenderer (Basic:1)")
+            if location == lg.location:
+                return [lg]
+            raise AssertionError(location)
+
+        with patch.object(core, "discover_locations", return_value=[basic]), \
+                patch.object(core, "_probe_http_renderer_locations", return_value=[]), \
+                patch.object(
+                    core, "_probe_lg_renderer_locations",
+                    return_value=[lg.location],
+                ) as lg_probe, \
+                patch.object(core, "fetch_renderers", side_effect=fetch):
+            found = core.discover_renderers(timeout=0.01, fetch_timeout=1)
+        self.assertEqual([r.udn for r in found], ["uuid:lg"])
+        lg_probe.assert_called_once_with(skip_hosts=set())
+
+    def test_lg_probe_deep_scans_hint_hosts_only(self):
+        with patch.object(core, "_neighbor_hosts", return_value=["192.0.2.80"]), \
+                patch.object(
+                    core, "_probe_tcp_endpoints",
+                    return_value=[("192.0.2.80", 7000)],
+                ) as endpoint_probe, \
+                patch.object(
+                    core, "_deep_probe_lg_renderer",
+                    return_value="http://192.0.2.80:41123/",
+                ) as deep:
+            locations = core._probe_lg_renderer_locations()
+        self.assertEqual(locations, ["http://192.0.2.80:41123/"])
+        deep.assert_called_once_with("192.0.2.80")
+        endpoints = endpoint_probe.call_args.args[0]
+        self.assertIn(("192.0.2.80", 7000), endpoints)
+        self.assertIn(("192.0.2.80", 3001), endpoints)
+
+    def test_lg_description_probe_finds_random_port_root(self):
+        def fake_check(url, timeout):
+            return url == "http://192.0.2.80:41123/"
+
+        with patch.object(core, "_is_renderer_description", side_effect=fake_check) as check:
+            url = core._probe_renderer_paths(
+                "192.0.2.80", [3000, 41123], timeout=0.1, budget=0.5
+            )
+        self.assertEqual(url, "http://192.0.2.80:41123/")
+        self.assertTrue(check.called)
+
+    def test_discover_renderers_expands_multi_renderer_descriptions(self):
+        first = renderer("http://192.0.2.50:49494/device.xml", "uuid:first")
+        second = renderer("http://192.0.2.50:49494/device.xml", "uuid:second")
+        with patch.object(core, "discover_locations", return_value=[first.location]), \
+                patch.object(core, "_probe_http_renderer_locations", return_value=[]), \
+                patch.object(core, "_probe_lg_renderer_locations", return_value=[]), \
+                patch.object(core, "fetch_renderers", return_value=[first, second]):
+            found = core.discover_renderers(timeout=0.01, fetch_timeout=1)
+        self.assertEqual([r.udn for r in found], ["uuid:first", "uuid:second"])
 
     def test_no_renderer_still_reports_discovery_failure(self):
         with patch.object(core, "discover_locations", return_value=[]), \
-                patch.object(core, "_probe_http_renderer_locations", return_value=[]):
+                patch.object(core, "_probe_http_renderer_locations", return_value=[]), \
+                patch.object(core, "_probe_lg_renderer_locations", return_value=[]):
             with self.assertRaisesRegex(RuntimeError, "No DLNA renderer found"):
                 core.discover_renderers(timeout=0.01, fetch_timeout=1)
 
@@ -1862,6 +2297,74 @@ class DescriptionTests(unittest.TestCase):
                 with patch.object(core.urllib.request, "urlopen", return_value=io.BytesIO(xml.encode())):
                     device = core.fetch_renderer("http://renderer.test/descriptions/device.xml")
                 self.assertEqual(device.avtransport_control, expected)
+
+    def test_fetch_renderers_reads_all_embedded_mediarenderers(self):
+        xml = """<root xmlns="urn:schemas-upnp-org:device-1-0">
+          <URLBase>http://192.0.2.60:9000/upnp/</URLBase>
+          <device>
+            <deviceType>urn:schemas-upnp-org:device:Basic:1</deviceType>
+            <friendlyName>Combined media box</friendlyName>
+            <UDN>uuid:root</UDN>
+            <deviceList>
+              <device>
+                <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+                <friendlyName>Living room player</friendlyName>
+                <UDN>uuid:living</UDN>
+                <serviceList><service>
+                  <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                  <controlURL>living/av</controlURL>
+                </service></serviceList>
+              </device>
+              <device>
+                <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+                <friendlyName>Bedroom player</friendlyName>
+                <UDN>uuid:bedroom</UDN>
+                <serviceList><service>
+                  <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                  <controlURL>bedroom/av</controlURL>
+                </service></serviceList>
+              </device>
+            </deviceList>
+          </device>
+        </root>"""
+        def open_xml(_url, timeout=None):
+            return io.BytesIO(xml.encode())
+
+        with patch.object(core.urllib.request, "urlopen", side_effect=open_xml):
+            renderers = core.fetch_renderers("http://192.0.2.60/device.xml")
+            first = core.fetch_renderer("http://192.0.2.60/device.xml")
+        self.assertEqual(
+            [(r.udn, r.friendly_name) for r in renderers],
+            [("uuid:living", "Living room player"), ("uuid:bedroom", "Bedroom player")],
+        )
+        self.assertEqual(
+            [r.avtransport_control for r in renderers],
+            [
+                "http://192.0.2.60:9000/upnp/living/av",
+                "http://192.0.2.60:9000/upnp/bedroom/av",
+            ],
+        )
+        self.assertEqual(first.udn, "uuid:living")
+
+    def test_fetch_renderer_accepts_unnamespaced_description(self):
+        xml = """<root>
+          <device>
+            <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+            <friendlyName>Legacy renderer</friendlyName>
+            <UDN>uuid:legacy</UDN>
+            <serviceList><service>
+              <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+              <controlURL>/AVTransport/control</controlURL>
+            </service></serviceList>
+          </device>
+        </root>"""
+        with patch.object(
+                core.urllib.request, "urlopen",
+                return_value=io.BytesIO(xml.encode())) as urlopen:
+            device = core.fetch_renderer("http://192.0.2.70:1400/device.xml", timeout=1)
+        self.assertEqual(device.friendly_name, "Legacy renderer")
+        self.assertEqual(device.avtransport_control, "http://192.0.2.70:1400/AVTransport/control")
+        urlopen.assert_called_once_with("http://192.0.2.70:1400/device.xml", timeout=1)
 
 class PulseOutputsTests(unittest.TestCase):
     def test_pulse_snapshot_reused_within_tick(self):
@@ -1978,6 +2481,52 @@ class PulseOutputsTests(unittest.TestCase):
                 else:
                     self.assertNotIn(("set-default-sink", speaker), output_calls)
 
+    def test_route_mpris_suppressed_input_to_local_sink(self):
+        outputs = app.PulseOutputs()
+        sink_indices = {
+            app.COMPAT_SINK: 7, app.SILENT_SINK: 8, "speaker": 9,
+        }
+        inputs = [{
+            "id": 11, "sink_index": 8,
+            "app": "rust-radio", "media": "Station",
+        }]
+        calls = []
+
+        def fake_pactl(*args):
+            calls.append(args)
+            return subprocess.CompletedProcess(["pactl"], 0, "", "")
+
+        with patch.object(outputs, "pactl", side_effect=fake_pactl):
+            outputs.route_mpris_inputs(
+                {"rustradio"}, "auto", sink_indices, inputs=inputs,
+                local_names={"rustradio"}, local_sink="speaker",
+            )
+        self.assertIn(("move-sink-input", "11", "speaker"), calls)
+        self.assertEqual(inputs[0]["sink_index"], 9)
+
+    def test_move_inputs_off_compat_sink_to_local_sink(self):
+        outputs = app.PulseOutputs()
+        sink_indices = {
+            app.COMPAT_SINK: 7, app.SILENT_SINK: 8, "speaker": 9,
+        }
+        inputs = [{
+            "id": 11, "sink_index": 7,
+            "app": "firefox", "media": "music",
+        }]
+        calls = []
+
+        def fake_pactl(*args):
+            calls.append(args)
+            return subprocess.CompletedProcess(["pactl"], 0, "", "")
+
+        with patch.object(outputs, "pactl", side_effect=fake_pactl):
+            outputs.move_inputs_off_sinks(
+                {app.COMPAT_SINK}, "speaker",
+                sink_indices=sink_indices, inputs=inputs,
+            )
+        self.assertIn(("move-sink-input", "11", "speaker"), calls)
+        self.assertEqual(inputs[0]["sink_index"], 9)
+
     def test_mpris_set_volume_sets_property(self):
         monitor = app.MprisMonitor.__new__(app.MprisMonitor)
         monitor.bus = Mock()
@@ -1991,6 +2540,47 @@ class PulseOutputsTests(unittest.TestCase):
             args[4].unpack(),
             (app.PLAYER_IFACE, "Volume", 0.0),
         )
+
+    def test_mpris_poll_reads_next_previous_capabilities(self):
+        bus = "org.mpris.MediaPlayer2.rustradio"
+        monitor = app.MprisMonitor.__new__(app.MprisMonitor)
+        monitor.identity_cache = {}
+
+        class Result:
+            def __init__(self, value):
+                self.value = value
+
+            def unpack(self):
+                return (self.value,)
+
+        class Bus:
+            def call_sync(self, bus_name, _path, _iface, method, params,
+                          _reply_type, _flags, _timeout, _cancellable):
+                if method == "ListNames":
+                    return Result([bus])
+                if method == "Get":
+                    return Result("Rust Radio")
+                if method == "GetAll":
+                    return Result({
+                        "PlaybackStatus": "Playing",
+                        "Metadata": {
+                            "xesam:url": "https://radio.test/stream",
+                            "xesam:title": "Station",
+                        },
+                        "Position": 0,
+                        "Volume": 1.0,
+                        "CanGoNext": True,
+                        "CanGoPrevious": False,
+                    })
+                raise AssertionError(method)
+
+        monitor.bus = Bus()
+        players = monitor.poll()
+        self.assertTrue(players[0]["can_next"])
+        self.assertFalse(players[0]["can_previous"])
+        info = app.Engine._parse_player(players[0])
+        self.assertTrue(info["can_next"])
+        self.assertFalse(info["can_previous"])
 
     def test_mpris_poll_uses_get_all_for_player_properties(self):
         monitor = app.MprisMonitor.__new__(app.MprisMonitor)
@@ -2542,6 +3132,62 @@ class TrayUiTests(unittest.TestCase):
         self.tray.control_menu.show_all()
         self.assertTrue(self.tray.pause_item.get_visible())
         self.assertFalse(self.tray.next_item.get_visible())
+
+        self.tray._apply_state(self.state)
+        self.assertFalse(self.tray.pause_item.get_visible())
+        self.assertFalse(self.tray.stop_item.get_visible())
+        self.assertFalse(self.tray.controls_separator.get_visible())
+
+    def test_cast_controls_visible_for_active_nonmanual_cast(self):
+        cast_state = replace(
+            self.state, cast_active=True, cast_paused=True,
+            cast_has_prev=True, cast_has_next=False,
+        )
+        self.tray._apply_state(cast_state)
+        for item in (
+            *self.tray._pause_items, *self.tray._prev_items,
+            *self.tray._stop_items,
+        ):
+            self.assertTrue(item.get_visible())
+            self.assertTrue(item.get_sensitive())
+        for item in self.tray._next_items:
+            self.assertFalse(item.get_visible())
+        for item in self.tray._pause_items:
+            self.assertEqual(self.label_text(item), "Resume")
+        self.assertTrue(self.tray.controls_separator.get_visible())
+        self.assertTrue(self.tray.compact_controls_separator.get_visible())
+        self.tray.prev_item.activate()
+        self.tray.engine.cast_previous.assert_called_once_with()
+
+        self.tray._apply_state(replace(
+            cast_state, cast_paused=False,
+            cast_has_prev=False, cast_has_next=True,
+        ))
+        self.assertEqual(self.label_text(self.tray.pause_item), "Pause")
+        self.assertFalse(self.tray.prev_item.get_visible())
+        self.assertTrue(self.tray.next_item.get_visible())
+
+        self.tray._on_toggle_pause()
+        self.tray.engine.toggle_cast_pause.assert_called_once_with()
+        self.tray.next_item.activate()
+        self.tray.engine.cast_next.assert_called_once_with()
+        self.tray.stop_item.activate()
+        self.tray.engine.stop_cast.assert_called_once_with()
+
+        # After Stop cast, controls give way to a Start cast button.
+        stopped_state = replace(
+            self.state, cast_active=False, cast_restart_available=True,
+        )
+        self.tray._apply_state(stopped_state)
+        for item in self.tray._start_items:
+            self.assertTrue(item.get_visible())
+            self.assertTrue(item.get_sensitive())
+        for item in (*self.tray._pause_items, *self.tray._stop_items):
+            self.assertFalse(item.get_visible())
+        self.assertTrue(self.tray.controls_separator.get_visible())
+        self.assertTrue(self.tray.compact_controls_separator.get_visible())
+        self.tray.start_item.activate()
+        self.tray.engine.start_cast.assert_called_once_with()
 
         self.tray._apply_state(self.state)
         self.assertFalse(self.tray.pause_item.get_visible())

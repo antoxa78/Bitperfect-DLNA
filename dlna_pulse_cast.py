@@ -94,7 +94,22 @@ def _parse_ssdp_headers(message: str) -> dict:
     return headers
 
 
-_MAX_UNICAST_PROBE_HOSTS = 512
+_MAX_UNICAST_PROBE_HOSTS = 1024
+_LG_HINT_PORTS = (1809, 3000, 3001, 7000, 7250, 9197)
+_DESC_PROBE_PATHS = (
+    "/",
+    "/description.xml",
+    "/MediaRenderer/desc.xml",
+    "/dmr/SDM.xml",
+    "/dmr/DeviceDescription.xml",
+    "/xml/device_description.xml",
+    "/DeviceDescription.xml",
+    "/rootDesc.xml",
+    "/device.xml",
+    "/upnp/dev/MediaRenderer/desc.xml",
+)
+_DEEP_SCAN_CACHE = {}
+_DEEP_SCAN_RETRY_SECONDS = 60.0
 
 
 def _ipv4_networks() -> List[tuple]:
@@ -141,7 +156,7 @@ def _unicast_probe_hosts(networks: List[tuple]) -> List[str]:
     """Hosts on each local IPv4 link to probe with unicast SSDP M-SEARCH.
 
     Some Wi-Fi/AP setups filter multicast between clients even though direct
-    TCP/UDP to the renderer works. Probing the local subnet (at most a /24 per
+    TCP/UDP to the renderer works. Probing the local subnet (up to /22 per
     interface) lets SSDP discovery still reach those devices.
     """
     hosts: List[str] = []
@@ -149,7 +164,7 @@ def _unicast_probe_hosts(networks: List[tuple]) -> List[str]:
     for address, prefix in networks:
         try:
             ip = int.from_bytes(socket.inet_aton(address), "big")
-            prefix = max(24, min(32, int(prefix)))
+            prefix = max(22, min(32, int(prefix)))
         except (OSError, TypeError, ValueError):
             continue
         mask = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF
@@ -179,6 +194,210 @@ def _ssdp_search_message(search_target: str) -> bytes:
     ).encode("ascii")
 
 
+def _probe_tcp_endpoints(
+    endpoints, timeout: float = 1.0, connect_timeout: float = 0.2,
+    max_pending: int = 800,
+) -> List[tuple]:
+    """Non-blocking parallel TCP connect probe for (host, port) pairs."""
+    iterator = iter(endpoints)
+    pending = {}
+    open_endpoints: List[tuple] = []
+    poller = select.poll()
+    deadline = time.monotonic() + max(0.05, timeout)
+    exhausted = False
+
+    def launch() -> None:
+        nonlocal exhausted
+        while len(pending) < max_pending and not exhausted:
+            try:
+                endpoint = next(iterator)
+            except StopIteration:
+                exhausted = True
+                break
+            host, port = endpoint
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            except OSError:
+                exhausted = True
+                break
+            sock.setblocking(False)
+            try:
+                rc = sock.connect_ex((host, port))
+            except OSError:
+                sock.close()
+                continue
+            if rc == 0:
+                open_endpoints.append((host, port))
+                sock.close()
+            elif rc in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
+                fd = sock.fileno()
+                pending[fd] = (sock, endpoint, time.monotonic())
+                poller.register(fd, select.POLLOUT)
+            else:
+                sock.close()
+
+    try:
+        launch()
+        while pending or not exhausted:
+            now = time.monotonic()
+            for fd, (sock, _endpoint, started) in list(pending.items()):
+                if now - started >= connect_timeout:
+                    try:
+                        poller.unregister(fd)
+                    except (OSError, KeyError):
+                        pass
+                    pending.pop(fd, None)
+                    sock.close()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not pending:
+                launch()
+                continue
+            try:
+                events = poller.poll(max(1, int(min(remaining, 0.05) * 1000)))
+            except OSError:
+                break
+            for fd, _event in events:
+                entry = pending.pop(fd, None)
+                if entry is None:
+                    continue
+                sock, endpoint, _started = entry
+                try:
+                    poller.unregister(fd)
+                except (OSError, KeyError):
+                    pass
+                try:
+                    if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+                        open_endpoints.append(endpoint)
+                except OSError:
+                    pass
+                sock.close()
+            launch()
+    finally:
+        for sock, _endpoint, _started in pending.values():
+            sock.close()
+    return open_endpoints
+
+
+def _neighbor_hosts() -> List[str]:
+    """Return IPv4 neighbors from the Linux ARP table."""
+    hosts: List[str] = []
+    try:
+        with open("/proc/net/arp", "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()[1:]
+    except OSError:
+        return hosts
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        address, flags = parts[0], parts[2]
+        try:
+            if not (int(flags, 16) & 0x2):
+                continue
+        except ValueError:
+            continue
+        if not address or address.startswith("127.") or address == "0.0.0.0":
+            continue
+        if address not in hosts:
+            hosts.append(address)
+    return hosts
+
+
+def _is_renderer_description(url: str, timeout: float = 0.5) -> bool:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            body = response.read(512 * 1024)
+    except Exception:
+        return False
+    return b"MediaRenderer" in body and b"AVTransport" in body
+
+
+def _probe_renderer_paths(
+    host: str, ports: List[int], timeout: float = 0.5, budget: float = 2.0
+) -> Optional[str]:
+    if not ports:
+        return None
+    stop = threading.Event()
+    deadline = time.monotonic() + max(0.2, budget)
+
+    def probe(port: int) -> Optional[str]:
+        for path in _DESC_PROBE_PATHS:
+            remaining = deadline - time.monotonic()
+            if stop.is_set() or remaining <= 0:
+                return None
+            url = f"http://{host}:{port}{path}"
+            if _is_renderer_description(url, timeout=min(timeout, remaining)):
+                stop.set()
+                return url
+        return None
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(ports)))
+    try:
+        futures = [pool.submit(probe, port) for port in ports]
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                url = future.result()
+            except Exception:
+                url = None
+            if url:
+                stop.set()
+                for pending in futures:
+                    pending.cancel()
+                return url
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return None
+
+
+def _deep_probe_lg_renderer(host: str) -> Optional[str]:
+    key = host
+    now = time.monotonic()
+    if now - float(_DEEP_SCAN_CACHE.get(key) or 0.0) < _DEEP_SCAN_RETRY_SECONDS:
+        return None
+    endpoints = ((host, port) for port in range(1000, 50001))
+    open_ports = sorted({
+        port for _host, port in _probe_tcp_endpoints(
+            endpoints, timeout=4.0, connect_timeout=0.2, max_pending=800
+        )
+    })
+    url = _probe_renderer_paths(host, open_ports, timeout=0.5)
+    if url is None:
+        _DEEP_SCAN_CACHE[key] = time.monotonic()
+    return url
+
+
+def _probe_lg_renderer_locations(skip_hosts=None) -> List[str]:
+    """Find LG webOS-style renderers whose description is on a random port.
+
+    Some LG webOS TVs ignore SSDP entirely, including unicast M-SEARCH, while
+    still exposing LG service ports. Identify candidate hosts through those
+    ports, then scan 1000-50000 for an HTTP description document.
+    """
+    skip = set(skip_hosts or ())
+    hosts = [host for host in _neighbor_hosts() if host not in skip]
+    if not hosts:
+        return []
+    hint_endpoints = [
+        (host, port) for host in hosts for port in _LG_HINT_PORTS
+    ]
+    open_hints = _probe_tcp_endpoints(
+        hint_endpoints, timeout=0.5, connect_timeout=0.2,
+        max_pending=max(1, min(800, len(hint_endpoints))),
+    )
+    candidates = []
+    for host, _port in open_hints:
+        if host not in candidates:
+            candidates.append(host)
+    locations: List[str] = []
+    for host in candidates:
+        url = _deep_probe_lg_renderer(host)
+        if url:
+            locations.append(url)
+    return locations
+
+
 def discover_locations(timeout: float = 2.5) -> List[str]:
     """Discover UPnP device description locations via SSDP.
 
@@ -190,6 +409,9 @@ def discover_locations(timeout: float = 2.5) -> List[str]:
     """
     search_targets = (
         "urn:schemas-upnp-org:device:MediaRenderer:1",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+        "urn:lge-com:service:webos-second-screen:1",
+        "upnp:rootdevice",
         "ssdp:all",
     )
     networks = _ipv4_networks()
@@ -280,6 +502,7 @@ def _probe_http_renderer_locations(
         return []
     pending = {}
     open_hosts: List[str] = []
+    poller = select.poll()
     for host in hosts:
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -295,7 +518,8 @@ def _probe_http_renderer_locations(
             open_hosts.append(host)
             sock.close()
         elif rc in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
-            pending[sock] = host
+            pending[sock.fileno()] = (sock, host)
+            poller.register(sock.fileno(), select.POLLOUT)
         else:
             sock.close()
     deadline = time.monotonic() + max(0.05, timeout)
@@ -305,13 +529,18 @@ def _probe_http_renderer_locations(
             if remaining <= 0:
                 break
             try:
-                _r, writable, _x = select.select(
-                    [], list(pending), [], min(remaining, 0.05)
-                )
-            except (OSError, ValueError):
+                events = poller.poll(max(1, int(min(remaining, 0.05) * 1000)))
+            except OSError:
                 break
-            for sock in writable:
-                host = pending.pop(sock)
+            for fd, _event in events:
+                entry = pending.pop(fd, None)
+                if entry is None:
+                    continue
+                sock, host = entry
+                try:
+                    poller.unregister(fd)
+                except (OSError, KeyError):
+                    pass
                 try:
                     if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
                         open_hosts.append(host)
@@ -319,51 +548,78 @@ def _probe_http_renderer_locations(
                     pass
                 sock.close()
     finally:
-        for sock in pending:
+        for sock, _host in pending.values():
             sock.close()
     return [f"http://{host}:{port}/device.xml" for host in open_hosts]
 
 
-def fetch_renderer(location: str, timeout: float = 3.0) -> Renderer:
+def fetch_renderers(location: str, timeout: float = 3.0) -> List[Renderer]:
+    """Fetch every MediaRenderer described at a UPnP device description URL.
+
+    The root device may itself be a renderer, or it may embed one or more
+    renderer devices (``deviceList/device``); combined devices can expose
+    several renderers in a single description document.
+    """
     with urllib.request.urlopen(location, timeout=timeout) as response:
         xml = response.read()
     root = ET.fromstring(xml)
-    ns = {"d": "urn:schemas-upnp-org:device-1-0"}
-    base_url = root.findtext("d:URLBase", default="", namespaces=ns).strip() or location
-    device = root.find(".//d:device", ns)
-    if device is None:
+    # Accept both the standard default namespace and un-namespaced XML from
+    # non-compliant devices by comparing local element names only.
+    for elem in root.iter():
+        if isinstance(elem.tag, str) and "}" in elem.tag:
+            elem.tag = elem.tag.split("}", 1)[1]
+    root_base = (root.findtext("URLBase") or "").strip()
+    devices = root.findall(".//device")
+    if not devices:
         raise RuntimeError(f"{location}: no <device> in description")
-    device_type = device.findtext("d:deviceType", default="", namespaces=ns)
-    if "MediaRenderer" not in device_type:
-        raise RuntimeError(f"{location}: not a MediaRenderer ({device_type})")
-    friendly_name = device.findtext("d:friendlyName", default="Unknown renderer", namespaces=ns)
-    udn = device.findtext("d:UDN", default="", namespaces=ns)
-
-    avtransport_control = avtransport_type = None
-    rendering_control = rendering_control_type = None
-    for service in device.findall("d:serviceList/d:service", ns):
-        service_type = service.findtext("d:serviceType", default="", namespaces=ns)
-        control_url = service.findtext("d:controlURL", default="", namespaces=ns)
-        if not service_type or not control_url:
+    renderers: List[Renderer] = []
+    first_type = ""
+    first_error = ""
+    for device in devices:
+        device_type = (device.findtext("deviceType") or "").strip()
+        if not first_type:
+            first_type = device_type
+        if "MediaRenderer" not in device_type:
             continue
-        control = urllib.parse.urljoin(base_url, control_url)
-        if ":service:AVTransport:" in service_type:
-            avtransport_control = control
-            avtransport_type = service_type
-        elif ":service:RenderingControl:" in service_type:
-            rendering_control = control
-            rendering_control_type = service_type
-    if not avtransport_control or not avtransport_type:
-        raise RuntimeError(f"{location}: AVTransport service not advertised")
-    return Renderer(
-        location=location,
-        friendly_name=friendly_name,
-        udn=udn,
-        avtransport_control=avtransport_control,
-        avtransport_type=avtransport_type,
-        rendering_control=rendering_control,
-        rendering_control_type=rendering_control_type,
-    )
+        base_url = (device.findtext("URLBase") or "").strip() or root_base or location
+        friendly_name = device.findtext("friendlyName") or "Unknown renderer"
+        udn = device.findtext("UDN") or ""
+        avtransport_control = avtransport_type = None
+        rendering_control = rendering_control_type = None
+        for service in device.findall("serviceList/service"):
+            service_type = service.findtext("serviceType") or ""
+            control_url = service.findtext("controlURL") or ""
+            if not service_type or not control_url:
+                continue
+            control = urllib.parse.urljoin(base_url, control_url)
+            if ":service:AVTransport:" in service_type:
+                avtransport_control = control
+                avtransport_type = service_type
+            elif ":service:RenderingControl:" in service_type:
+                rendering_control = control
+                rendering_control_type = service_type
+        if not avtransport_control or not avtransport_type:
+            if not first_error:
+                first_error = f"{location}: AVTransport service not advertised"
+            continue
+        renderers.append(Renderer(
+            location=location,
+            friendly_name=friendly_name,
+            udn=udn,
+            avtransport_control=avtransport_control,
+            avtransport_type=avtransport_type,
+            rendering_control=rendering_control,
+            rendering_control_type=rendering_control_type,
+        ))
+    if not renderers:
+        if "MediaRenderer" in first_type:
+            raise RuntimeError(first_error or f"{location}: AVTransport service not advertised")
+        raise RuntimeError(f"{location}: not a MediaRenderer ({first_type})")
+    return renderers
+
+
+def fetch_renderer(location: str, timeout: float = 3.0) -> Renderer:
+    return fetch_renderers(location, timeout)[0]
 
 
 def _renderer_cache_path():
@@ -406,10 +662,10 @@ def discover_renderers(
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=min(12, len(locations))
         ) as pool:
-            futures = [pool.submit(fetch_renderer, loc, fetch_timeout) for loc in locations]
+            futures = [pool.submit(fetch_renderers, loc, fetch_timeout) for loc in locations]
             for future in concurrent.futures.as_completed(futures):
                 try:
-                    fetched.append(future.result())
+                    fetched.extend(future.result())
                 except Exception as exc:
                     errors.append(str(exc))
         return fetched
@@ -426,16 +682,26 @@ def discover_renderers(
         return unique
 
     locations = discover_locations(timeout=timeout)
-    unique = dedupe(fetch_locations(locations))
-    if not unique:
-        probe_timeout = min(0.4, max(0.1, float(fetch_timeout) * 0.2))
-        known_locations = set(locations)
-        fallback_locations = [
-            loc for loc in _probe_http_renderer_locations(timeout=probe_timeout)
-            if loc not in known_locations
-        ]
-        if fallback_locations:
-            unique = dedupe(fetch_locations(fallback_locations))
+    # Always probe the default HTTP description endpoint too: a network may
+    # deliver SSDP for some renderers while filtering UDP/SSDP for others.
+    probe_timeout = min(0.4, max(0.1, float(fetch_timeout) * 0.2))
+    known_locations = set(locations)
+    fallback_locations = [
+        loc for loc in _probe_http_renderer_locations(timeout=probe_timeout)
+        if loc not in known_locations
+    ]
+    base_locations = locations + fallback_locations
+    unique = dedupe(fetch_locations(base_locations))
+    discovered_hosts = {
+        urllib.parse.urlsplit(renderer.location).hostname or ""
+        for renderer in unique
+    }
+    lg_locations = [
+        loc for loc in _probe_lg_renderer_locations(skip_hosts=discovered_hosts)
+        if loc not in known_locations and loc not in fallback_locations
+    ]
+    if lg_locations:
+        unique = dedupe(unique + fetch_locations(lg_locations))
     if name_filter:
         unique = [
             r for r in unique if name_filter.lower() in r.friendly_name.lower()

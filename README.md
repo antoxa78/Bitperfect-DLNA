@@ -73,10 +73,15 @@ renderer volume to 100 at cast start but never unmutes it. Enable it only
 with independent hardware volume control set to a safe level.
 
 If multicast SSDP is filtered by the network, discovery also sends unicast
-M-SEARCH probes to hosts on the local IPv4 subnet. As a last resort it probes
-the local subnet for Bitperfect Player's default HTTP description endpoint on
-port `49494` (`/device.xml`), so Android TV power saving or UDP filtering does
-not hide the renderer.
+M-SEARCH probes to hosts on the local IPv4 subnet (up to a `/22`) for
+MediaRenderer, AVTransport, LG webOS second-screen, root-device and
+`ssdp:all` targets. It always merges in a fallback probe for Bitperfect
+Player's default HTTP description endpoint on port `49494` (`/device.xml`),
+so partial SSDP delivery does not hide additional renderers. For LG webOS
+TVs that ignore SSDP and publish their description on a random TCP port,
+candidate hosts are identified from LG service ports and scanned for a
+MediaRenderer description. Descriptions that embed multiple MediaRenderer
+devices are expanded into separate entries.
 
 Fooyin's Run Services plugin can also launch
 `python3 /path/to/Bitperfect-DLNA/dlna_cast_file.py "%filepath%"` for a single
@@ -105,6 +110,17 @@ unifies the player bridges, direct file casting and system-audio fallback:
 * **Auto-stop manual cast**: release a manually cast file automatically when
   the renderer reports playback finished (disable to keep the cast active
   until **Stop cast**).
+* **Cast controls**: while a cast is active, the tray menus show
+  **Pause/Resume**, **Previous track**, **Next track** and **Stop cast**.
+  They control a manual file queue directly, pause/resume and switch tracks
+  through the source player for MPRIS casts (when the player advertises
+  Previous/Next), and pause/resume or stop the live compatibility stream.
+  **Stop cast** returns audio to the laptop speakers: MPRIS inputs are moved
+  to the local hardware sink with local volume restored, and stopping a
+  compatibility cast restores the hardware default sink and moves system
+  streams off the compatibility sink. A **Start cast** button then appears
+  while the stopped source is still playing so casting can be resumed
+  explicitly.
 * **System integration** submenu: toggle **Desktop notifications** (renderer
   connected/disconnected, manual cast started), **Restore previous output on
   quit**, and choose a **Startup delay** (0–30 s, useful for autostart before

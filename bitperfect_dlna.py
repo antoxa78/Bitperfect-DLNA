@@ -744,11 +744,53 @@ class PulseOutputs:
         low = app.strip().lower()
         return low in mpris_names or self._norm_app(low) in mpris_names
 
+    def local_sink(self, preferred: Optional[str] = None) -> Optional[str]:
+        """Return a real (non-virtual) output sink for local playback."""
+        ours = {COMPAT_SINK, SILENT_SINK}
+        indices = self.sink_index_map()
+        if preferred and preferred not in ours and preferred in indices:
+            return preferred
+        current = self.get_default_sink()
+        if isinstance(current, str) and current not in ours and current in indices:
+            return current
+        return next(
+            (name for _idx, name in sorted(indices.items(), key=lambda item: item[1])
+             if name not in ours),
+            None,
+        )
+
+    def move_mpris_inputs_to_sink(
+        self, names: Set[str], target_sink: Optional[str],
+        sink_indices: Optional[Dict[str, int]] = None,
+        inputs: Optional[List[dict]] = None,
+    ) -> None:
+        if not names or not target_sink:
+            return
+        with self.lock:
+            if sink_indices is None:
+                sink_indices = self.sink_index_map()
+            target_idx = sink_indices.get(target_sink)
+            if target_idx is None:
+                return
+            if inputs is None:
+                inputs = self._sink_inputs_locked()
+            for inp in inputs:
+                app = inp["app"].strip().lower()
+                if not self._is_mpris_app(app, names):
+                    continue
+                if inp["sink_index"] == target_idx:
+                    continue
+                res = self.pactl("move-sink-input", str(inp["id"]), target_sink)
+                if res.returncode == 0:
+                    inp["sink_index"] = target_idx
+
     def route_mpris_inputs(
         self, mpris_names: Set[str], mode: str,
         sink_indices: Optional[Dict[str, int]] = None,
         inputs: Optional[List[dict]] = None,
         fallback_mpris_names: Optional[Set[str]] = None,
+        local_names: Optional[Set[str]] = None,
+        local_sink: Optional[str] = None,
     ) -> Optional[List[dict]]:
         with self.lock:
             if sink_indices is None:
@@ -759,8 +801,14 @@ class PulseOutputs:
             for inp in inputs:
                 app = inp["app"].strip().lower()
                 is_mpris = self._is_mpris_app(app, mpris_names)
+                is_local = bool(
+                    local_names and local_sink
+                    and self._is_mpris_app(app, local_names)
+                )
                 on_silent = silent_idx is not None and inp["sink_index"] == silent_idx
-                if is_mpris:
+                if is_local:
+                    target_name = local_sink
+                elif is_mpris:
                     target_name = SILENT_SINK if mode in ("auto", "bitperfect") else COMPAT_SINK
                 elif mode == "auto" and fallback_mpris_names is not None and (
                     on_silent or self._is_mpris_app(app, fallback_mpris_names)
@@ -772,7 +820,7 @@ class PulseOutputs:
                     target_name = COMPAT_SINK
                 else:
                     continue
-                target_idx = sink_indices.get(target_name)
+                target_idx = sink_indices.get(target_name or "")
                 if target_idx is not None and inp["sink_index"] != target_idx:
                     res = self.pactl("move-sink-input", str(inp["id"]), target_name)
                     if res.returncode == 0:
@@ -801,6 +849,32 @@ class PulseOutputs:
                     continue
                 active.append(inp)
             return active
+
+    def move_inputs_off_sinks(
+        self, sink_names: Set[str], target_sink: Optional[str],
+        sink_indices: Optional[Dict[str, int]] = None,
+        inputs: Optional[List[dict]] = None,
+    ) -> None:
+        if not target_sink:
+            return
+        with self.lock:
+            if sink_indices is None:
+                sink_indices = self.sink_index_map()
+            target_idx = sink_indices.get(target_sink)
+            if target_idx is None:
+                return
+            source_indices = {sink_indices.get(name) for name in sink_names}
+            source_indices.discard(None)
+            if inputs is None:
+                inputs = self._sink_inputs_locked()
+            for inp in inputs:
+                if inp["sink_index"] not in source_indices:
+                    continue
+                if inp["sink_index"] == target_idx:
+                    continue
+                res = self.pactl("move-sink-input", str(inp["id"]), target_sink)
+                if res.returncode == 0:
+                    inp["sink_index"] = target_idx
 
     def move_other_inputs_to_compat(self, mpris_names: Set[str]) -> None:
         with self.lock:
@@ -944,6 +1018,18 @@ class MprisMonitor:
             LOG.debug("MPRIS Set Volume %.2f failed for %s: %s", volume, bus_name, exc)
             return False
 
+    def command(self, bus_name: str, method: str) -> bool:
+        """Invoke a no-argument MPRIS Player method (Play/Pause/Next/...)."""
+        try:
+            self.bus.call_sync(
+                bus_name, MPRIS_PATH, PLAYER_IFACE, method, None, None,
+                Gio.DBusCallFlags.NONE, 600, None,
+            )
+            return True
+        except Exception as exc:
+            LOG.debug("MPRIS %s failed for %s: %s", method, bus_name, exc)
+            return False
+
     def poll(self) -> List[dict]:
         try:
             names_result = self.bus.call_sync(
@@ -978,6 +1064,8 @@ class MprisMonitor:
                 metadata = properties.get("Metadata") or {}
                 position = int(properties.get("Position") or 0)
                 volume_value = properties.get("Volume")
+                can_next = bool(properties.get("CanGoNext"))
+                can_previous = bool(properties.get("CanGoPrevious"))
             except Exception:
                 try:
                     status = str(self._get(bus_name, PLAYER_IFACE, "PlaybackStatus"))
@@ -987,6 +1075,14 @@ class MprisMonitor:
                         volume_value = self._get(bus_name, PLAYER_IFACE, "Volume")
                     except Exception:
                         volume_value = None
+                    try:
+                        can_next = bool(self._get(bus_name, PLAYER_IFACE, "CanGoNext"))
+                    except Exception:
+                        can_next = False
+                    try:
+                        can_previous = bool(self._get(bus_name, PLAYER_IFACE, "CanGoPrevious"))
+                    except Exception:
+                        can_previous = False
                 except Exception:
                     continue
             volume = known_mpris_volume(volume_value)
@@ -998,6 +1094,8 @@ class MprisMonitor:
                 "meta": metadata,
                 "position_us": position,
                 "volume": volume,
+                "can_next": can_next,
+                "can_previous": can_previous,
             })
         for name in list(self.identity_cache):
             if name not in live:
@@ -1080,6 +1178,11 @@ class UiState:
     manual_paused: bool = False
     manual_has_next: bool = False
     manual_has_prev: bool = False
+    cast_active: bool = False
+    cast_paused: bool = False
+    cast_has_prev: bool = False
+    cast_has_next: bool = False
+    cast_restart_available: bool = False
     renderers: Tuple[Tuple[str, str], ...] = ()
     renderer_location: str = ""
     searching: bool = False
@@ -1119,6 +1222,13 @@ class Engine:
         self._manual_pause_toggle = False
         self._manual_next_request = False
         self._manual_prev_request = False
+        self._cast_pause_toggle = False
+        self._cast_next_request = False
+        self._cast_prev_request = False
+        self._cast_stop_request = False
+        self._cast_start_request = False
+        self._cast_restart_available = False
+        self.compat_stopped = False
         self._default_dirty = False
         self._rediscover = False
         self._reset_renderer = False
@@ -1158,6 +1268,7 @@ class Engine:
         # initiated on the renderer while the source keeps playing stay
         # paused instead of being auto-resumed.
         self.mpris_paused_by_source = False
+        self.mpris_paused_by_renderer = False
         self.mpris_player_bus: Optional[str] = None
         self.mpris_muted_bus: Optional[str] = None
         self.mpris_muted_volume: Optional[float] = None
@@ -1173,6 +1284,11 @@ class Engine:
         self.compat_server: Optional[core.StreamServer] = None
         self.compat_url: Optional[str] = None
         self.compat_mime = "audio/flac"
+        self.compat_paused = False
+        self._cast_control_active = False
+        self._cast_control_paused = False
+        self._cast_control_has_prev = False
+        self._cast_control_has_next = False
         self.compat_active = False
         self.compat_last_input = 0.0
         self.compat_grace_until = 0.0
@@ -1497,6 +1613,43 @@ class Engine:
             self._manual_prev_request = True
         self._wake.set()
 
+    def toggle_cast_pause(self) -> None:
+        with self._lock:
+            if self.manual_active or self.manual_pending is not None:
+                self._manual_pause_toggle = True
+            else:
+                self._cast_pause_toggle = True
+        self._wake.set()
+
+    def cast_next(self) -> None:
+        with self._lock:
+            if self.manual_active:
+                self._manual_next_request = True
+            else:
+                self._cast_next_request = True
+        self._wake.set()
+
+    def cast_previous(self) -> None:
+        with self._lock:
+            if self.manual_active:
+                self._manual_prev_request = True
+            else:
+                self._cast_prev_request = True
+        self._wake.set()
+
+    def stop_cast(self) -> None:
+        with self._lock:
+            if self.manual_active or self.manual_pending is not None:
+                self._cancel_manual_request = True
+            else:
+                self._cast_stop_request = True
+        self._wake.set()
+
+    def start_cast(self) -> None:
+        with self._lock:
+            self._cast_start_request = True
+        self._wake.set()
+
     def rediscover(self) -> None:
         with self._lock:
             self._rediscover = True
@@ -1811,6 +1964,8 @@ class Engine:
             "status": player["status"],
             "position_us": int(player.get("position_us") or 0),
             "volume": volume,
+            "can_next": bool(player.get("can_next")),
+            "can_previous": bool(player.get("can_previous")),
             "metadata": {
                 "title": str(meta.get("xesam:title") or ""),
                 "artist": artist,
@@ -1862,6 +2017,27 @@ class Engine:
         return info.get("title") or info.get("identity") or info.get("suffix") or "player"
 
     # ── MPRIS casting ────────────────────────────────────────────────────
+
+    @staticmethod
+    def _mpris_names(players: List[dict]) -> Set[str]:
+        names: Set[str] = set()
+        for player in players:
+            for candidate in (player.get("suffix"), player.get("identity")):
+                name = str(candidate or "").strip().lower()
+                if name:
+                    names.add(name)
+                    names.add(PulseOutputs._norm_app(name))
+        names.discard("")
+        return names
+
+    def _local_output_sink(self, sink_indices: Dict[str, int]) -> Optional[str]:
+        preferred = self.settings.get("previous_default_sink")
+        if (isinstance(preferred, str)
+                and preferred not in (COMPAT_SINK, SILENT_SINK)
+                and preferred in sink_indices):
+            return preferred
+        local = self.pulse.local_sink(None)
+        return local if isinstance(local, str) else None
 
     @staticmethod
     def _mpris_has_pulse_input(info: dict, sink_inputs: List[dict]) -> bool:
@@ -1935,6 +2111,7 @@ class Engine:
         self.mpris_paused_by_source = False
         self.mpris_hist = None
         self.mpris_seen_active = False
+        self.mpris_paused_by_renderer = False
         self._mpris_audio_properties = {}
 
     def _mpris_seek_target_us(self, position_us: int) -> int:
@@ -2024,6 +2201,7 @@ class Engine:
         self.mpris_pending_seek_us = seek_target_us if needs_seek else 0
         self.mpris_seek_attempts = 0
         self.mpris_paused_by_source = False
+        self.mpris_paused_by_renderer = False
         self.mpris_player_bus = info["bus"]
         self.mpris_seen_active = False
         if kind == "file":
@@ -2077,6 +2255,7 @@ class Engine:
             self.mpris_pending_seek_us = 0
         self.mpris_seek_attempts = 0
         self.mpris_paused_by_source = False
+        self.mpris_paused_by_renderer = False
 
     def _mpris_verify_pending_seek(self, renderer: core.Renderer, position_us: int) -> None:
         """Retry/verify the initial seek once the renderer is playing.
@@ -2153,9 +2332,11 @@ class Engine:
             self._mpris_restore(renderer, metadata, position_us)
             return
         if state in ("PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"):
-            if state == "PLAYING":
+            if state in ("PLAYING", "TRANSITIONING"):
                 self.mpris_paused_by_source = False
-                self._mpris_verify_pending_seek(renderer, position_us)
+                self.mpris_paused_by_renderer = False
+                if state == "PLAYING":
+                    self._mpris_verify_pending_seek(renderer, position_us)
             elif state == "PAUSED_PLAYBACK" and self.mpris_paused_by_source:
                 # The source itself was paused and is playing again; resume
                 # the renderer we paused for it. A renderer-initiated pause
@@ -2163,21 +2344,25 @@ class Engine:
                 self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
                 self.mpris_grace_until = now + 2.5
                 self.mpris_paused_by_source = False
+                self.mpris_paused_by_renderer = False
                 if self.mpris_seekable and self._mpris_needs_seek(position_us):
                     target_us = self._mpris_seek_target_us(position_us)
                     self._try_seek(renderer, target_us)
                     self.mpris_pending_seek_us = target_us
                     self.mpris_seek_attempts = 0
+            elif state == "PAUSED_PLAYBACK":
+                self.mpris_paused_by_renderer = True
             return
         if now < self.mpris_grace_until:
             return False
         if state == "UNKNOWN":
-            self._mpris_restore(renderer, metadata, position_us)
+            self.mpris_restore(renderer, metadata, position_us)
         return False
 
     def _mpris_ensure_paused(self, renderer: core.Renderer, info: dict, meta_key: tuple) -> bool:
         metadata = info["metadata"]
         self.mpris_paused_by_source = True
+        self.mpris_paused_by_renderer = False
         state, uri = self._state_and_uri(renderer)
         now = time.monotonic()
         if self._renderer_external_playback(renderer, state, uri):
@@ -2384,6 +2569,7 @@ class Engine:
         self.compat_active = False
         self.compat_grace_until = 0.0
         self.compat_seen_active = False
+        self.compat_paused = False
 
     def _compat_audio_properties(self) -> Dict[str, object]:
         codec = self.settings.get("compat_codec", "flac")
@@ -2437,6 +2623,8 @@ class Engine:
         self.compat_active = True
         self.compat_grace_until = time.monotonic() + 2.5
         self.compat_seen_active = False
+        self.compat_paused = False
+        self.compat_stopped = False
         self.compat_suppressed = False
         self.compat_suppressed_signature = None
         if old is not None:
@@ -2478,10 +2666,12 @@ class Engine:
             self._compat_restore(renderer)
             return False
         if state in ("PLAYING", "TRANSITIONING"):
+            self.compat_paused = False
             return False
         # A pause initiated on the renderer must be respected; restoring or
         # sending Play here would make the stream start playing again.
         if state == "PAUSED_PLAYBACK":
+            self.compat_paused = True
             return False
         if now < self.compat_grace_until:
             return False
@@ -2504,6 +2694,7 @@ class Engine:
         })
         self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
         self.compat_grace_until = time.monotonic() + 2.5
+        self.compat_paused = False
 
     # ── Manual file cast ─────────────────────────────────────────────────
 
@@ -2964,6 +3155,11 @@ class Engine:
             manual_paused=self.manual_paused,
             manual_has_next=bool(self.manual_queue),
             manual_has_prev=bool(self.manual_history),
+            cast_active=self._cast_control_active,
+            cast_paused=self._cast_control_paused,
+            cast_has_prev=self._cast_control_has_prev,
+            cast_has_next=self._cast_control_has_next,
+            cast_restart_available=self._cast_restart_available,
             renderers=tuple(display),
             renderer_location=self.renderer.location if self.renderer is not None else "",
             searching=self.searching,
@@ -3019,6 +3215,11 @@ class Engine:
 
     def _tick(self) -> None:
         self._next_wait = self.TICK_SECONDS
+        self._cast_control_active = False
+        self._cast_control_paused = False
+        self._cast_control_has_prev = False
+        self._cast_control_has_next = False
+        self._cast_restart_available = False
         sink_indices = self.pulse.ensure_sinks()
 
         # Apply UI-triggered rediscovery / discovery-setting changes.
@@ -3074,26 +3275,41 @@ class Engine:
         LOG.debug("MPRIS poll: %s", [
             (p.get("suffix"), p.get("status"), p.get("key")) for p in infos
         ])
-        def player_names(players: List[dict]) -> Set[str]:
-            names: Set[str] = set()
-            for p in players:
-                for candidate in (p.get("suffix"), p.get("identity")):
-                    name = str(candidate or "").strip().lower()
-                    if name:
-                        names.add(name)
-                        names.add(PulseOutputs._norm_app(name))
-            names.discard("")
-            return names
-
-        all_mpris_names = player_names(raw_players)
+        all_mpris_names = self._mpris_names(raw_players)
         mode = self.settings.get("mode", "auto")
         mpris_names = (
-            player_names([p for p in infos if p.get("normalized") is not None])
+            self._mpris_names([p for p in infos if p.get("normalized") is not None])
             if mode == "auto" else all_mpris_names
+        )
+        with self._lock:
+            cast_start_request = self._cast_start_request
+            self._cast_start_request = False
+        if cast_start_request:
+            self.mpris_suppressed_key = None
+            self.compat_suppressed = False
+            self.compat_suppressed_signature = None
+            if self.compat_stopped:
+                self.compat_stopped = False
+                if mode in ("auto", "system"):
+                    if self.settings.get("use_default_sink", True):
+                        self._default_dirty = True
+                    else:
+                        self.pulse.move_other_inputs_to_compat(mpris_names)
+            LOG.info("Start cast requested")
+        suppressed_names = set()
+        if self.mpris_suppressed_key is not None:
+            suppressed_names = self._mpris_names([
+                info for info in infos
+                if info.get("key") == self.mpris_suppressed_key
+            ])
+        local_sink = (
+            self._local_output_sink(sink_indices) if suppressed_names else None
         )
         sink_inputs = self.pulse.route_mpris_inputs(
             mpris_names, mode, sink_indices,
             fallback_mpris_names=all_mpris_names - mpris_names if mode == "auto" else None,
+            local_names=suppressed_names or None,
+            local_sink=local_sink,
         )
         for info in infos:
             info["direct_audio"] = not self._mpris_has_pulse_input(info, sink_inputs)
@@ -3120,6 +3336,14 @@ class Engine:
                 self.manual_queue = []
                 self.manual_history = []
                 self.manual_cancel_requested = True
+            cast_pause_request = self._cast_pause_toggle
+            self._cast_pause_toggle = False
+            cast_next_request = self._cast_next_request
+            self._cast_next_request = False
+            cast_prev_request = self._cast_prev_request
+            self._cast_prev_request = False
+            cast_stop_request = self._cast_stop_request
+            self._cast_stop_request = False
 
         if self._stop.is_set():
             return
@@ -3213,6 +3437,8 @@ class Engine:
             )
             if self.mpris_suppressed_key is not None and not suppressed_is_playing:
                 self.mpris_suppressed_key = None
+            if self.mpris_suppressed_key is not None and suppressed_is_playing:
+                self._cast_restart_available = True
             candidates = [
                 info for info in infos
                 if info.get("key") != self.mpris_suppressed_key
@@ -3221,6 +3447,8 @@ class Engine:
 
         compat_now = False
         if allow_compat:
+            if self.compat_stopped:
+                self._cast_restart_available = True
             ignore = mpris_names if mode != "system" else set()
             compat_inputs = self.pulse.compat_inputs(ignore, sink_indices, sink_inputs)
             compat_signature = tuple(sorted(
@@ -3239,9 +3467,10 @@ class Engine:
                     self.compat_suppressed_signature = None
             if compat_inputs:
                 self.compat_last_input = time.monotonic()
-                compat_now = not self.compat_suppressed
-            elif not self.compat_suppressed and self.compat_active \
-                    and time.monotonic() - self.compat_last_input < 2.0:
+                compat_now = not self.compat_suppressed and not self.compat_stopped
+            elif (not self.compat_suppressed and not self.compat_stopped
+                  and self.compat_active
+                  and time.monotonic() - self.compat_last_input < 2.0):
                 compat_now = True
 
         if mode == "auto":
@@ -3271,16 +3500,55 @@ class Engine:
                 if self.compat_active:
                     self._release_compat(renderer, stop=False)
                 external = False
+                cast_active = False
                 if selected is not None:
                     external = self._handle_mpris(renderer, selected, mstate or "") is True
                     cast_active = (
                         self.mpris_key is not None
                         and selected.get("key") == self.mpris_key
                     )
+                    if cast_active and cast_stop_request:
+                        self.mpris_suppressed_key = self.mpris_key
+                        self._release_mpris(renderer, stop=True)
+                        cast_active = False
+                        self._cast_restart_available = True
+                        local_sink = self._local_output_sink(sink_indices)
+                        if local_sink:
+                            self.pulse.move_mpris_inputs_to_sink(
+                                self._mpris_names([selected]), local_sink,
+                                sink_indices=sink_indices, inputs=sink_inputs,
+                            )
+                    if cast_active and cast_next_request and selected.get("can_next"):
+                        self.monitor.command(selected["bus"], "Next")
+                    if cast_active and cast_prev_request and selected.get("can_previous"):
+                        self.monitor.command(selected["bus"], "Previous")
+                    if cast_active and cast_pause_request:
+                        if self.mpris_paused_by_renderer:
+                            self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+                            self.mpris_paused_by_renderer = False
+                            self.mpris_grace_until = time.monotonic() + 2.5
+                        elif action == "mpris_paused":
+                            if not self.monitor.command(selected["bus"], "Play"):
+                                LOG.debug(
+                                    "MPRIS Play failed for %s", selected.get("bus")
+                                )
+                        elif not self.monitor.command(selected["bus"], "PlayPause"):
+                            self._call(renderer, "Pause", {"InstanceID": "0"})
+                            self.mpris_paused_by_renderer = True
                     if cast_active and selected.get("direct_audio"):
                         self._mute_mpris_local_output(selected)
                     else:
                         self._restore_mpris_local_mute()
+                    self._cast_control_active = cast_active
+                    self._cast_control_paused = cast_active and (
+                        action == "mpris_paused" or self.mpris_paused_by_renderer
+                    )
+                    self._cast_control_has_prev = cast_active and bool(
+                        selected.get("can_previous")
+                    )
+                    self._cast_control_has_next = cast_active and bool(
+                        selected.get("can_next")
+                    )
                     metadata = selected["metadata"]
                     title = metadata.get("title") or ""
                     artist = metadata.get("artist") or ""
@@ -3292,10 +3560,9 @@ class Engine:
                         detail = selected.get("suffix", "")
                     if external:
                         self._set_ui("Playing on renderer")
-                    elif (action == "mpris_playing"
-                            and selected.get("key") == self.mpris_suppressed_key):
+                    elif selected.get("key") == self.mpris_suppressed_key:
                         self._set_ui("Idle")
-                    elif action == "mpris_paused":
+                    elif action == "mpris_paused" or self.mpris_paused_by_renderer:
                         self._set_ui(f"Bit-perfect paused — {label}", detail)
                     else:
                         self._set_ui(f"Bit-perfect — {label}", detail)
@@ -3305,10 +3572,42 @@ class Engine:
                 if self.mpris_key is not None:
                     self._release_mpris(renderer, stop=False)
                 external = self._handle_compat(renderer) is True
+                cast_active = (
+                    self.compat_active and not external and not self.compat_suppressed
+                )
+                if cast_active and cast_stop_request:
+                    self.compat_suppressed = True
+                    self.compat_suppressed_signature = self.compat_inputs_signature
+                    self.compat_stopped = True
+                    self._cast_restart_available = True
+                    local_sink = self._local_output_sink(sink_indices)
+                    if local_sink:
+                        # Return system audio to the laptop speakers instead of
+                        # leaving applications on the now-unloaded compat sink.
+                        self.pulse.set_default_sink(local_sink)
+                        self.pulse.move_inputs_off_sinks(
+                            {COMPAT_SINK}, local_sink,
+                            sink_indices=sink_indices, inputs=sink_inputs,
+                        )
+                        LOG.info("Stopped compatibility cast; default sink -> %s", local_sink)
+                    self._release_compat(renderer, stop=True)
+                    cast_active = False
+                elif cast_active and cast_pause_request:
+                    if self.compat_paused:
+                        self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+                        self.compat_paused = False
+                        self.compat_grace_until = time.monotonic() + 2.5
+                    else:
+                        self._call(renderer, "Pause", {"InstanceID": "0"})
+                        self.compat_paused = True
+                self._cast_control_active = cast_active
+                self._cast_control_paused = cast_active and self.compat_paused
                 if external:
                     self._set_ui("Playing on renderer")
                 elif self.compat_suppressed:
                     self._set_ui("Idle")
+                elif cast_active and self.compat_paused:
+                    self._set_ui("System audio paused (compatibility)", "not bit-perfect")
                 else:
                     self._set_ui("System audio (compatibility)", "not bit-perfect")
             else:
@@ -3705,7 +4004,7 @@ class TrayApp:
         self._state_lock = threading.Lock()
         self._pending_state: Optional[UiState] = None
         self._state_update_id = 0
-        self._pending_control_visibility: Optional[Tuple[bool, bool, bool, bool]] = None
+        self._pending_control_visibility: Optional[Tuple[bool, bool, bool, bool, bool]] = None
         self._tooltip = ""
         self._pause_icon = "media-playback-pause"
         self._tray_icon_state = "idle"
@@ -3914,17 +4213,21 @@ class TrayApp:
         self.cast_folder_item.connect("activate", self._on_cast_folder)
 
 
+        self.start_item = _icon_menu_item("Start cast", "media-playback-start")
+        self.start_item.set_sensitive(False)
+        self.start_item.connect("activate", self._on_start_cast)
+
         self.pause_item = _icon_menu_item("Pause", "media-playback-pause")
         self.pause_item.set_sensitive(False)
         self.pause_item.connect("activate", self._on_toggle_pause)
 
         self.prev_item = _icon_menu_item("Previous track", "media-skip-backward")
         self.prev_item.set_sensitive(False)
-        self.prev_item.connect("activate", lambda *_: self.engine.manual_previous())
+        self.prev_item.connect("activate", lambda *_: self.engine.cast_previous())
 
         self.next_item = _icon_menu_item("Next track", "media-skip-forward")
         self.next_item.set_sensitive(False)
-        self.next_item.connect("activate", lambda *_: self.engine.manual_next())
+        self.next_item.connect("activate", lambda *_: self.engine.cast_next())
 
         self.stop_item = _icon_menu_item("Stop cast", "media-playback-stop")
         self.stop_item.set_sensitive(False)
@@ -3980,6 +4283,7 @@ class TrayApp:
         self.menu.append(self.status_item)
         self.controls_separator = Gtk.SeparatorMenuItem()
         self.menu.append(self.controls_separator)
+        self.menu.append(self.start_item)
         self.menu.append(self.pause_item)
         self.menu.append(self.prev_item)
         self.menu.append(self.next_item)
@@ -4015,17 +4319,21 @@ class TrayApp:
         self.control_menu.append(self.compact_status_item)
         self.compact_controls_separator = Gtk.SeparatorMenuItem()
         self.control_menu.append(self.compact_controls_separator)
+        self.compact_start_item = _icon_menu_item("Start cast", "media-playback-start")
+        self.compact_start_item.set_sensitive(False)
+        self.compact_start_item.connect("activate", self._on_start_cast)
+        self.control_menu.append(self.compact_start_item)
         self.compact_pause_item = _icon_menu_item("Pause", "media-playback-pause")
         self.compact_pause_item.set_sensitive(False)
         self.compact_pause_item.connect("activate", self._on_toggle_pause)
         self.control_menu.append(self.compact_pause_item)
         self.compact_prev_item = _icon_menu_item("Previous track", "media-skip-backward")
         self.compact_prev_item.set_sensitive(False)
-        self.compact_prev_item.connect("activate", lambda *_: self.engine.manual_previous())
+        self.compact_prev_item.connect("activate", lambda *_: self.engine.cast_previous())
         self.control_menu.append(self.compact_prev_item)
         self.compact_next_item = _icon_menu_item("Next track", "media-skip-forward")
         self.compact_next_item.set_sensitive(False)
-        self.compact_next_item.connect("activate", lambda *_: self.engine.manual_next())
+        self.compact_next_item.connect("activate", lambda *_: self.engine.cast_next())
         self.control_menu.append(self.compact_next_item)
         self.compact_stop_item = _icon_menu_item("Stop cast", "media-playback-stop")
         self.compact_stop_item.set_sensitive(False)
@@ -4036,8 +4344,10 @@ class TrayApp:
         self._prev_items = [self.prev_item, self.compact_prev_item]
         self._next_items = [self.next_item, self.compact_next_item]
         self._stop_items = [self.stop_item, self.compact_stop_item]
+        self._start_items = [self.start_item, self.compact_start_item]
         for item in (
-            *self._pause_items, *self._prev_items, *self._next_items, *self._stop_items,
+            *self._pause_items, *self._prev_items, *self._next_items,
+            *self._stop_items, *self._start_items,
         ):
             # AppIndicator/GTK may call show_all() again when attaching the
             # menu. These rows are state-managed and must not reappear just
@@ -4257,14 +4567,15 @@ class TrayApp:
         return False
 
     def _apply_control_visibility(
-        self, visibility: Tuple[bool, bool, bool, bool]
+        self, visibility: Tuple[bool, bool, bool, bool, bool]
     ) -> None:
-        pause, previous, next_track, stop = visibility
+        pause, previous, next_track, stop, start = visibility
         for items, visible in (
             (self._pause_items, pause),
             (self._prev_items, previous),
             (self._next_items, next_track),
             (self._stop_items, stop),
+            (self._start_items, start),
         ):
             for item in items:
                 if item.get_visible() != visible:
@@ -4281,10 +4592,13 @@ class TrayApp:
 
     def _set_control_visibility(self, state: UiState) -> None:
         visibility = (
-            state.manual_playing,
-            state.manual_playing and state.manual_has_prev,
-            state.manual_playing and state.manual_has_next,
-            state.manual_active,
+            state.manual_playing or state.cast_active,
+            (state.manual_playing and state.manual_has_prev)
+            or (state.cast_active and state.cast_has_prev),
+            (state.manual_playing and state.manual_has_next)
+            or (state.cast_active and state.cast_has_next),
+            state.manual_active or state.cast_active,
+            state.cast_restart_available,
         )
         if self.menu.get_mapped() or self.control_menu.get_mapped():
             self._pending_control_visibility = visibility
@@ -4359,14 +4673,15 @@ class TrayApp:
             )
             for item in (self.properties_item, self.compact_properties_item):
                 _set_menu_text(item, properties)
-            if changed("manual_paused"):
+            cast_paused = state.manual_paused or state.cast_paused
+            if changed("manual_paused", "cast_paused", "cast_active"):
                 for item in self._pause_items:
                     _set_menu_item_label(
                         item,
-                        "Resume" if state.manual_paused else "Pause",
-                        "media-playback-start" if state.manual_paused else "media-playback-pause",
+                        "Resume" if cast_paused else "Pause",
+                        "media-playback-start" if cast_paused else "media-playback-pause",
                     )
-            pause_icon = "media-playback-start" if state.manual_paused else "media-playback-pause"
+            pause_icon = "media-playback-start" if cast_paused else "media-playback-pause"
             if pause_icon != self._pause_icon:
                 self._pause_icon = pause_icon
                 if not self._wayland_backend:
@@ -4825,10 +5140,13 @@ class TrayApp:
         )
 
     def _on_toggle_pause(self, *_args) -> None:
-        self.engine.toggle_manual_pause()
+        self.engine.toggle_cast_pause()
 
     def _on_cancel_manual(self, *_args) -> None:
-        self.engine.cancel_manual_file()
+        self.engine.stop_cast()
+
+    def _on_start_cast(self, *_args) -> None:
+        self.engine.start_cast()
 
     def _on_open_log(self, *_args) -> None:
         try:
