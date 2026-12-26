@@ -2506,7 +2506,7 @@ class PackagingDependencyTests(unittest.TestCase):
         self.assertIsNotNone(match)
         version = match.group(1)
         self.assertEqual(version, app.APP_VERSION)
-        self.assertEqual(version, "1.1.0~beta2")
+        self.assertEqual(version, "1.1.0~beta3")
         self.assertIn("~beta", version)
         self.assertNotIn("1.1.0beta", version)
 

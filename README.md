@@ -248,14 +248,14 @@ make deb
 # or: ./packaging/build-deb.sh
 ```
 
-The package is written to `dist/bitperfect-dlna_1.1.0~beta2_all.deb` and declares
+The package is written to `dist/bitperfect-dlna_1.1.0~beta3_all.deb` and declares
 all runtime dependencies listed under Requirements in its `Depends` field,
 including `gir1.2-xapp-1.0`, `pulseaudio-utils`, a PipeWire-Pulse or
 PulseAudio server (`pipewire-pulse | pulseaudio`), `librsvg2-common`,
 `ffmpeg`, and `libnotify-bin`. Install it with:
 
 ```bash
-sudo apt install ./dist/bitperfect-dlna_1.1.0~beta2_all.deb
+sudo apt install ./dist/bitperfect-dlna_1.1.0~beta3_all.deb
 ```
 
 `apt` resolves and installs any missing dependencies automatically (graphical
@@ -265,7 +265,7 @@ dependencies; if `dpkg -i` was used already, finish with
 `sudo apt-get install -f`.
 
 GitHub Actions runs the regression tests, validates packaging files, builds
-the `.deb`, and uploads it as the `bitperfect-dlna_1.1.0~beta2_all` workflow artifact.
+the `.deb`, and uploads it as the `bitperfect-dlna_1.1.0~beta3_all` workflow artifact.
 
 Installed commands:
 

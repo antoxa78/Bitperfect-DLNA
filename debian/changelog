@@ -1,3 +1,14 @@
+bitperfect-dlna (1.1.0~beta3) beta; urgency=medium
+
+  * Serve the live FLAC compatibility stream as audio/ogg with an .ogg URL,
+    matching its Ogg encapsulation and the Opus stream path.
+  * Verify and cover bit-perfect local routing for other apps, recovery from
+    UNKNOWN renderer transport state, skipping unreadable queued manual
+    files, restoring local audio while the renderer is offline, and startup
+    without a separate GLibUnix namespace.
+
+ -- Anton <anton.b1978@gmail.com>  Sat, 26 Dec 2026 19:20:00 +0200
+
 bitperfect-dlna (1.1.0~beta2) beta; urgency=medium
 
   * Preserve renderer volume and mute by default, with an opt-in
