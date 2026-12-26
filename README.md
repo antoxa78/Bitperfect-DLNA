@@ -107,9 +107,9 @@ unifies the player bridges, direct file casting and system-audio fallback:
   sink rather than muted in the silent sink.
 * **Compatibility stream**: choose FLAC (lossless) or Opus, and the Opus
   bitrate (96–320 kbps); changes restart an active compatibility stream.
-* **Auto-stop manual cast**: release a manually cast file automatically when
-  the renderer reports playback finished (disable to keep the cast active
-  until **Stop cast**).
+* **Auto-stop manual cast** (Settings): release a manually cast file
+  automatically when the renderer reports playback finished (disable to keep
+  the cast active until **Stop cast**).
 * **Cast controls**: while a cast is active, the tray menus show
   **Pause/Resume**, **Previous track**, **Next track** and **Stop cast**.
   They control a manual file queue directly, pause/resume and switch tracks
@@ -121,22 +121,23 @@ unifies the player bridges, direct file casting and system-audio fallback:
   streams off the compatibility sink. A **Start cast** button then appears
   while the stopped source is still playing so casting can be resumed
   explicitly.
-* **System integration** submenu: toggle **Desktop notifications** (renderer
-  connected/disconnected, manual cast started), **Restore previous output on
-  quit**, and choose a **Startup delay** (0–30 s, useful for autostart before
-  the network/PulseAudio is ready). The app launcher uses the bundled
-  Bitperfect DLNA icon (`icons/hicolor/512x512/apps/bitperfect-dlna-app.png`,
-  installed as 16–512 px PNGs plus a scalable SVG), and the tray icon
-  reflects the current state (idle, connecting, casting, paused, error)
-  using the bundled symbolic icons, with fixed-colour light/dark panel
-  variants for legacy status-icon trays.
-* **Mode → Bit-perfect only**: only MPRIS players and manual file casts.
+* **Desktop notifications**, **Restore previous output on quit** and
+  **Startup delay** (0–30 s, useful for autostart before the
+  network/PulseAudio is ready) are in **Settings**. The app launcher uses the
+  bundled Bitperfect DLNA icon
+  (`icons/hicolor/512x512/apps/bitperfect-dlna-app.png`, installed as
+  16–512 px PNGs plus a scalable SVG), and the tray icon reflects the current
+  state (idle, connecting, casting, paused, error) using the bundled symbolic
+  icons, with fixed-colour light/dark panel variants for legacy status-icon
+  trays.
+* **Mode → Bit-perfect only**: only MPRIS players and manual file casts;
+  other apps keep playing on this computer.
 * **Mode → System audio only**: everything through the PulseAudio sink.
-* **Cast** submenu: **Cast audio files…** (one or more files, queued
-  sequentially), **Cast audio folder…** (recursively queues all supported
-  audio files, naturally sorted), and **Auto-stop manual cast**. Folder scans
-  run in the background with a **Scanning folder…** indicator. The file chooser
-  includes supported extensions in both uppercase and lowercase.
+* **Cast audio files…** (one or more files, queued sequentially) and
+  **Cast audio folder…** (recursively queues all supported audio files,
+  naturally sorted) are in the top level of the menu. Folder scans run in the
+  background with a **Scanning folder…** indicator. The file chooser includes
+  supported extensions in both uppercase and lowercase.
 * **Left-click controls**: on XApp and legacy system tray desktops, left click
   opens a compact popup with only the current audio info and Pause/Resume,
   Previous track, Next track, Stop cast; right click opens the full menu. On
@@ -151,19 +152,21 @@ unifies the player bridges, direct file casting and system-audio fallback:
   track information, audio properties, and the current device.
 * **Renderer** submenu: lists every discovered DLNA renderer plus remembered
   devices so another one can be selected; the choice is remembered in
-  settings and displayed in the parent menu row. When a selected device
-  changes its DHCP address, its UPnP UDN (unique device identifier) is used
-  to find it rather than silently switching to another device at the old IP.
-  Device tooltips include the full name and description URL.
-* **Settings** submenu: groups **Mode**, **Compatibility stream** (FLAC/Opus
-  and Opus bitrate), **Force 100% renderer volume (bit-perfect)** (off by
-  default; changes volume at cast start/restore but preserves mute), **Discovery** (SSDP/cached/manual method, scan timeout,
-  retry interval, manual URL, remembered renderers), **System integration**
-  (notifications, restore output, startup delay), **Use as system default
-  output**, **Start automatically on login**, and log-file controls
-  (**Enable log file** / **Clear log file**).
-* **Rediscover renderer**, **Open log file**, **About** (version, license),
-  **Quit**.
+  settings and displayed in the parent menu row. **Rediscover renderer**,
+  **Add renderer URL…** and **Clear remembered renderers** are below the list.
+  When a selected device changes its DHCP address, its UPnP UDN (unique
+  device identifier) is used to find it rather than silently switching to
+  another device at the old IP. Device tooltips include the full name and
+  description URL.
+* **Mode** submenu: the parent row shows the active mode.
+* **Settings** submenu: **Use as system default output**, **Restore previous
+  output on quit**, **Force 100% renderer volume (bit-perfect)** (off by
+  default; changes volume at cast start/restore but preserves mute),
+  **Compatibility stream**, **Auto-stop manual cast**, **Desktop
+  notifications**, **Start automatically on login**, **Startup delay**,
+  **Discovery** (SSDP/cached/manual method, scan timeout, retry interval,
+  manual URL) and **Log** (open, clear, enable).
+* **About** (version, license) and **Quit**.
 
 ```bash
 python3 bitperfect_dlna.py            # GTK tray
@@ -244,14 +247,14 @@ make deb
 # or: ./packaging/build-deb.sh
 ```
 
-The package is written to `dist/bitperfect-dlna_1.1.0beta_all.deb` and declares
+The package is written to `dist/bitperfect-dlna_1.1.0~beta2_all.deb` and declares
 all runtime dependencies listed under Requirements in its `Depends` field,
 including `gir1.2-xapp-1.0`, `pulseaudio-utils`, a PipeWire-Pulse or
 PulseAudio server (`pipewire-pulse | pulseaudio`), `librsvg2-common`,
 `ffmpeg`, and `libnotify-bin`. Install it with:
 
 ```bash
-sudo apt install ./dist/bitperfect-dlna_1.1.0beta_all.deb
+sudo apt install ./dist/bitperfect-dlna_1.1.0~beta2_all.deb
 ```
 
 `apt` resolves and installs any missing dependencies automatically (graphical
@@ -261,7 +264,7 @@ dependencies; if `dpkg -i` was used already, finish with
 `sudo apt-get install -f`.
 
 GitHub Actions runs the regression tests, validates packaging files, builds
-the `.deb`, and uploads it as the `bitperfect-dlna_1.1.0beta_all` workflow artifact.
+the `.deb`, and uploads it as the `bitperfect-dlna_1.1.0~beta2_all` workflow artifact.
 
 Installed commands:
 

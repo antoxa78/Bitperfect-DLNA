@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 
 # ── Small helpers ─────────────────────────────────────────────────────────────
@@ -170,6 +170,7 @@ def _unicast_probe_hosts(networks: List[tuple]) -> List[str]:
         mask = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF
         first = ip & mask
         last = first | (~mask & 0xFFFFFFFF)
+        added = 0
         for candidate in range(first + 1, last):
             if candidate == ip:
                 continue
@@ -178,8 +179,9 @@ def _unicast_probe_hosts(networks: List[tuple]) -> List[str]:
                 continue
             seen.add(host)
             hosts.append(host)
-            if len(hosts) >= _MAX_UNICAST_PROBE_HOSTS:
-                return hosts
+            added += 1
+            if added >= _MAX_UNICAST_PROBE_HOSTS:
+                break
     return hosts
 
 
@@ -351,18 +353,24 @@ def _probe_renderer_paths(
     return None
 
 
-def _deep_probe_lg_renderer(host: str) -> Optional[str]:
+def _deep_probe_lg_renderer(host: str, budget: float = 4.0) -> Optional[str]:
     key = host
     now = time.monotonic()
     if now - float(_DEEP_SCAN_CACHE.get(key) or 0.0) < _DEEP_SCAN_RETRY_SECONDS:
         return None
+    started = time.monotonic()
+    budget = max(0.2, float(budget))
     endpoints = ((host, port) for port in range(1000, 50001))
     open_ports = sorted({
         port for _host, port in _probe_tcp_endpoints(
-            endpoints, timeout=4.0, connect_timeout=0.2, max_pending=800
+            endpoints, timeout=budget, connect_timeout=0.03, max_pending=800
         )
     })
-    url = _probe_renderer_paths(host, open_ports, timeout=0.5)
+    remaining = budget - (time.monotonic() - started)
+    url = _probe_renderer_paths(
+        host, open_ports, timeout=0.5,
+        budget=max(0.2, min(2.0, remaining)),
+    )
     if url is None:
         _DEEP_SCAN_CACHE[key] = time.monotonic()
     return url
@@ -373,7 +381,8 @@ def _probe_lg_renderer_locations(skip_hosts=None) -> List[str]:
 
     Some LG webOS TVs ignore SSDP entirely, including unicast M-SEARCH, while
     still exposing LG service ports. Identify candidate hosts through those
-    ports, then scan 1000-50000 for an HTTP description document.
+    ports, then scan 1000-50000 for an HTTP description document. The whole
+    probe is bounded so false-positive hosts cannot stall discovery.
     """
     skip = set(skip_hosts or ())
     hosts = [host for host in _neighbor_hosts() if host not in skip]
@@ -386,13 +395,23 @@ def _probe_lg_renderer_locations(skip_hosts=None) -> List[str]:
         hint_endpoints, timeout=0.5, connect_timeout=0.2,
         max_pending=max(1, min(800, len(hint_endpoints))),
     )
-    candidates = []
+    hint_counts: Dict[str, int] = {}
     for host, _port in open_hints:
-        if host not in candidates:
-            candidates.append(host)
+        hint_counts[host] = hint_counts.get(host, 0) + 1
+    candidates = sorted(hint_counts, key=lambda host: -hint_counts[host])
     locations: List[str] = []
-    for host in candidates:
-        url = _deep_probe_lg_renderer(host)
+    deadline = time.monotonic() + 4.0
+    for index, host in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.1:
+            break
+        if len(candidates) == 1:
+            url = _deep_probe_lg_renderer(host)
+        else:
+            left = len(candidates) - index
+            url = _deep_probe_lg_renderer(
+                host, budget=max(0.2, remaining / left)
+            )
         if url:
             locations.append(url)
     return locations
@@ -495,62 +514,22 @@ def _probe_http_renderer_locations(
 
     UDP/SSDP can be blocked or dropped while the renderer's HTTP description
     endpoint still answers (for example Android TV Wi-Fi power saving). This
-    bounded non-blocking TCP probe is a last-resort fallback.
+    bounded non-blocking TCP probe is a last-resort fallback and limits
+    concurrent sockets so a /22 scan cannot hit the process fd limit.
     """
     hosts = _unicast_probe_hosts(_ipv4_networks())
     if not hosts:
         return []
-    pending = {}
-    open_hosts: List[str] = []
-    poller = select.poll()
-    for host in hosts:
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        except OSError:
-            break
-        sock.setblocking(False)
-        try:
-            rc = sock.connect_ex((host, port))
-        except OSError:
-            sock.close()
-            continue
-        if rc == 0:
-            open_hosts.append(host)
-            sock.close()
-        elif rc in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
-            pending[sock.fileno()] = (sock, host)
-            poller.register(sock.fileno(), select.POLLOUT)
-        else:
-            sock.close()
-    deadline = time.monotonic() + max(0.05, timeout)
-    try:
-        while pending:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                events = poller.poll(max(1, int(min(remaining, 0.05) * 1000)))
-            except OSError:
-                break
-            for fd, _event in events:
-                entry = pending.pop(fd, None)
-                if entry is None:
-                    continue
-                sock, host = entry
-                try:
-                    poller.unregister(fd)
-                except (OSError, KeyError):
-                    pass
-                try:
-                    if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
-                        open_hosts.append(host)
-                except OSError:
-                    pass
-                sock.close()
-    finally:
-        for sock, _host in pending.values():
-            sock.close()
-    return [f"http://{host}:{port}/device.xml" for host in open_hosts]
+    timeout = max(0.05, float(timeout))
+    open_endpoints = _probe_tcp_endpoints(
+        ((host, port) for host in hosts),
+        timeout=timeout,
+        connect_timeout=max(0.02, min(0.2, timeout / 2.0)),
+        max_pending=min(800, max(1, len(hosts))),
+    )
+    return [
+        f"http://{host}:{port}/device.xml" for host, _port in open_endpoints
+    ]
 
 
 def fetch_renderers(location: str, timeout: float = 3.0) -> List[Renderer]:
@@ -618,8 +597,14 @@ def fetch_renderers(location: str, timeout: float = 3.0) -> List[Renderer]:
     return renderers
 
 
-def fetch_renderer(location: str, timeout: float = 3.0) -> Renderer:
-    return fetch_renderers(location, timeout)[0]
+def fetch_renderer(location: str, timeout: float = 3.0, udn: str = "") -> Renderer:
+    renderers = fetch_renderers(location, timeout)
+    if udn:
+        for renderer in renderers:
+            if renderer.udn == udn:
+                return renderer
+        raise RuntimeError(f"{location}: renderer UDN {udn} not advertised")
+    return renderers[0]
 
 
 def _renderer_cache_path():

@@ -1,24 +1,33 @@
-bitperfect-dlna (1.1.0beta) beta; urgency=medium
+bitperfect-dlna (1.1.0~beta2) beta; urgency=medium
 
   * Preserve renderer volume and mute by default, with an opt-in
     Force 100% renderer volume (bit-perfect) setting and
     --force-unity-gain flag that never unmutes.
   * Route MPRIS players without a castable file/HTTP URL to the
     compatibility sink instead of muting them.
-  * Track selected renderers by UDN across DHCP address changes, and
-    verify cast ownership before releasing or stopping renderer playback.
+  * Track selected renderers by UDN across DHCP address changes and
+    multi-renderer descriptions, and verify cast ownership before
+    releasing or stopping renderer playback.
   * Scope live system-audio streams to the selected renderer address and
     a random per-session URL.
   * Silence direct-ALSA MPRIS players via MPRIS Volume=0 while casting
     directly and restore the exact previous volume when the cast ends.
-  * Add unicast SSDP probes and an HTTP description fallback so DLNA
-    renderers are discovered when multicast is filtered.
+  * Add unicast SSDP probes, an HTTP description fallback, LG webOS
+    discovery, and expanded embedded MediaRenderer descriptions so DLNA
+    renderers are found when multicast is filtered.
+  * Add Pause/Resume, Previous/Next, Stop cast and Start cast tray
+    controls for manual, MPRIS and compatibility casts, including paused
+    and renderer-side stop handling.
   * Declare all runtime dependencies in the Debian package, including a
-    PipeWire-Pulse/PulseAudio server and librsvg2-common.
+    PipeWire-Pulse/PulseAudio server and librsvg2-common, and use the
+    Debian-correct 1.1.0~beta2 pre-release version.
   * Restore active streams to the default/previous sink on engine cleanup
-    instead of moving them to the first available sink (often HDMI).
+    and keep audio audible on the local output while no renderer is
+    available.
+  * Reorganize tray menus, support older GLib versions without a separate
+    GLibUnix namespace, and skip unreadable queued manual tracks.
 
- -- Anton <anton.b1978@gmail.com>  Sat, 26 Dec 2026 17:36:13 +0200
+ -- Anton <anton.b1978@gmail.com>  Sat, 26 Dec 2026 19:10:00 +0200
 
 bitperfect-dlna (1.0.8) stable; urgency=medium
 

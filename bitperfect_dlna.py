@@ -41,11 +41,17 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gio", "2.0")
 gi.require_version("GLib", "2.0")
-gi.require_version("GLibUnix", "2.0")
 gi.require_version("Pango", "1.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import AyatanaAppIndicator3, Gdk, GdkPixbuf, Gio, GLib, GLibUnix, Gtk, Pango
+from gi.repository import AyatanaAppIndicator3, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+try:
+    # Separate namespace only on newer GLib (2.80+).
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix
+except (ImportError, ValueError):
+    GLibUnix = None
 
 try:
     gi.require_version("XApp", "1.0")
@@ -313,7 +319,7 @@ def guess_url_mime(url: str) -> str:
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.1.0beta"
+APP_VERSION = "1.1.0~beta2"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -342,6 +348,8 @@ MODES = (
     ("bitperfect", "Bit-perfect only (MPRIS + files)"),
     ("system", "System audio only (compatibility)"),
 )
+
+MODE_SHORT_LABELS = {"auto": "Auto", "bitperfect": "Bit-perfect", "system": "System audio"}
 
 PREFERRED_PLAYERS = ("fooyin", "deadbeef", "strawberry", "rhythmbox", "vlc", "audacious")
 MPRIS_PREFIX = "org.mpris.MediaPlayer2."
@@ -710,6 +718,10 @@ class PulseOutputs:
             if created:
                 indices = self.sink_index_map()
             return indices
+
+    def sink_inputs(self) -> List[dict]:
+        with self.lock:
+            return self._sink_inputs_locked()
 
     def _sink_inputs_locked(self) -> List[dict]:
         res = self.pactl("list", "sink-inputs")
@@ -1185,6 +1197,8 @@ class UiState:
     cast_restart_available: bool = False
     renderers: Tuple[Tuple[str, str], ...] = ()
     renderer_location: str = ""
+    renderer_udn: str = ""
+    renderer_udns: Tuple[str, ...] = ()
     searching: bool = False
     compat_codec: str = "flac"
     compat_bitrate: str = "192k"
@@ -1198,6 +1212,10 @@ class UiState:
     restore_default_sink_on_quit: bool = True
     log_file_enabled: bool = True
     startup_delay: float = 0.0
+
+
+class ManualSourceError(RuntimeError):
+    """A queued file or URL cannot be opened (not a renderer failure)."""
 
 
 class Engine:
@@ -1234,7 +1252,9 @@ class Engine:
         self._reset_renderer = False
         self._compat_restart = False
         self._pending_renderer_location: Optional[str] = None
+        self._pending_renderer_udn: Optional[str] = None
         self._default_initialized = False
+        self._default_wanted: Optional[bool] = None
         self._last_state: Optional[UiState] = None
         self._renderer_failure_since: Optional[float] = None
 
@@ -1277,6 +1297,10 @@ class Engine:
         # Set when playback is stopped on the renderer itself; prevents the
         # poll loop from immediately re-casting the same still-playing track.
         self.mpris_suppressed_key: Optional[str] = None
+        # Player bus explicitly stopped from the tray Start/Stop controls.
+        # Unlike a renderer-initiated stop, this remains active while the
+        # source is paused or changes tracks until Start cast is pressed.
+        self.mpris_stopped_bus: Optional[str] = None
         self._mpris_audio_properties: Dict[str, object] = {}
         self._stream_properties_cache: Dict[str, Dict[str, object]] = {}
 
@@ -1319,6 +1343,7 @@ class Engine:
         # SetNext fails, so polling falls back to STOPPED-advance.
         self.manual_next: Optional[dict] = None
         self.manual_next_unsupported = False
+        self._manual_next_failed: Optional[str] = None
 
         self.status_text = "Starting…"
         self.status_detail = ""
@@ -1470,6 +1495,7 @@ class Engine:
                 self.settings["manual_renderer_url"] = renderer.location
             save_settings(self.settings)
             self._pending_renderer_location = renderer.location
+            self._pending_renderer_udn = renderer.udn or None
         self._wake.set()
 
     def clear_remembered_renderers(self) -> None:
@@ -1489,10 +1515,16 @@ class Engine:
             for old in items:
                 if not isinstance(old, dict):
                     continue
-                same = (
-                    (renderer.udn and old.get("udn") == renderer.udn)
-                    or old.get("location") == renderer.location
-                )
+                old_udn = str(old.get("udn") or "")
+                if renderer.udn and old_udn:
+                    # Several embedded renderers can share one description
+                    # location; the UDN is the device identity.
+                    same = old_udn == renderer.udn
+                else:
+                    same = (
+                        old.get("location") == renderer.location
+                        and old_udn == renderer.udn
+                    )
                 if same:
                     if not replaced:
                         updated.append(entry)
@@ -1603,12 +1635,12 @@ class Engine:
             self._manual_pause_toggle = True
         self._wake.set()
 
-    def manual_next(self) -> None:
+    def request_manual_next(self) -> None:
         with self._lock:
             self._manual_next_request = True
         self._wake.set()
 
-    def manual_previous(self) -> None:
+    def request_manual_previous(self) -> None:
         with self._lock:
             self._manual_prev_request = True
         self._wake.set()
@@ -1655,10 +1687,18 @@ class Engine:
             self._rediscover = True
         self._wake.set()
 
-    def select_renderer(self, location: str) -> None:
+    def select_renderer(self, location: str, udn: Optional[str] = None) -> None:
+        selected_udn = (udn or "").strip() or None
         with self._lock:
             changed = False
-            if self.settings.get("renderer_location") != location or any(
+            if selected_udn is not None:
+                if (self.settings.get("renderer_location") != location
+                        or self.settings.get("renderer_udn") != selected_udn):
+                    self.settings["renderer_location"] = location
+                    self.settings["renderer_udn"] = selected_udn
+                    changed = True
+                    LOG.info("Renderer selected: %s (%s)", location, selected_udn)
+            elif self.settings.get("renderer_location") != location or any(
                 r.location == location and r.udn != self.settings.get("renderer_udn")
                 for r in self.renderers
             ):
@@ -1673,6 +1713,7 @@ class Engine:
             if changed:
                 save_settings(self.settings)
             self._pending_renderer_location = location
+            self._pending_renderer_udn = selected_udn
         self._wake.set()
 
     # ── renderer access ──────────────────────────────────────────────────
@@ -1733,11 +1774,16 @@ class Engine:
                     candidates.append(renderer.location)
         for url in candidates:
             try:
-                renderer = core.fetch_renderer(url, timeout=max(2.0, timeout))
-                self._remember_renderer(renderer)
+                if udn:
+                    renderer = core.fetch_renderer(
+                        url, timeout=max(2.0, timeout), udn=udn
+                    )
+                else:
+                    renderer = core.fetch_renderer(url, timeout=max(2.0, timeout))
                 if udn and renderer.udn != udn:
                     LOG.warning("Selected renderer identity mismatch at %s; ignoring", url)
                     continue
+                self._remember_renderer(renderer)
                 return renderer
             except Exception as exc:
                 LOG.debug("Direct fetch of %s failed: %s", url, exc)
@@ -1765,11 +1811,16 @@ class Engine:
             if method == "manual":
                 if not manual_url:
                     raise RuntimeError("manual renderer URL is not configured")
-                renderer = core.fetch_renderer(manual_url, timeout=fetch_timeout)
+                if location == manual_url and udn:
+                    renderer = core.fetch_renderer(
+                        manual_url, timeout=fetch_timeout, udn=udn
+                    )
+                else:
+                    renderer = core.fetch_renderer(manual_url, timeout=fetch_timeout)
                 renderers = [renderer]
-                self._remember_renderer(renderer)
                 if location == manual_url and udn and renderer.udn != udn:
                     raise RuntimeError("manual renderer identity changed; reselect the device")
+                self._remember_renderer(renderer)
                 with self._lock:
                     if (self.settings.get("renderer_location") != renderer.location
                             or self.settings.get("renderer_udn") != (renderer.udn or None)):
@@ -2356,7 +2407,7 @@ class Engine:
         if now < self.mpris_grace_until:
             return False
         if state == "UNKNOWN":
-            self.mpris_restore(renderer, metadata, position_us)
+            self._mpris_restore(renderer, metadata, position_us)
         return False
 
     def _mpris_ensure_paused(self, renderer: core.Renderer, info: dict, meta_key: tuple) -> bool:
@@ -2660,6 +2711,7 @@ class Engine:
             LOG.info("Renderer playback stopped; releasing compatibility stream")
             self.compat_suppressed = True
             self.compat_suppressed_signature = self.compat_inputs_signature
+            self._cast_restart_available = True
             self._release_compat(renderer, stop=False)
             return False
         if uri != self.compat_url and state not in ("TRANSITIONING",):
@@ -2804,7 +2856,10 @@ class Engine:
         self._manual_audio_properties = prepared["audio_props"]
 
     def _start_manual(self, renderer: core.Renderer, raw_path: str) -> None:
-        prepared = self._prepare_manual(renderer, raw_path)
+        try:
+            prepared = self._prepare_manual(renderer, raw_path)
+        except Exception as exc:
+            raise ManualSourceError(str(exc)) from exc
         try:
             self._ensure_volume(renderer)
             self._call(renderer, "SetAVTransportURI", {
@@ -2827,6 +2882,26 @@ class Engine:
             f"{prepared['display']} → {renderer.friendly_name}",
         )
         self._queue_manual_next(renderer)
+
+    def _start_manual_skipping(
+        self, renderer: core.Renderer, path: str, backwards: bool = False
+    ) -> Optional[str]:
+        """Start path, moving on past files that cannot be opened. Returns
+        the last error if nothing could be started. Renderer errors still
+        propagate to the caller."""
+        while True:
+            try:
+                self._start_manual(renderer, path)
+                return None
+            except ManualSourceError as exc:
+                LOG.warning("Skipping %s: %s", path, exc)
+                self._notify("Skipped unplayable file", Path(path).name)
+                if backwards and self.manual_history:
+                    path = self.manual_history.pop()
+                elif self.manual_queue:
+                    path = self.manual_queue.pop(0)
+                else:
+                    return str(exc)
 
     # ── Manual gapless (SetNextAVTransportURI) ───────────────────────────
 
@@ -2864,12 +2939,15 @@ class Engine:
         ):
             return
         raw_path = self.manual_queue[0]
+        if raw_path == self._manual_next_failed:
+            return
         try:
             prepared = self._prepare_manual(renderer, raw_path)
         except Exception as exc:
             # Unreadable next file: leave it queued; STOPPED-advance will
             # surface the error when its turn comes, as before.
             LOG.warning("Gapless next prepare failed for %s: %s", raw_path, exc)
+            self._manual_next_failed = raw_path
             return
         if prepared["url"] == self.manual_url:
             # Same URI reads as a metadata update on renderers, not a
@@ -3009,7 +3087,7 @@ class Engine:
                 # by the explicit jump; _release_manual drops its server
                 # and _start_manual re-queues whatever follows.
                 self._release_manual(renderer, stop=False)
-                self._start_manual(renderer, next_path)
+                self._start_manual_skipping(renderer, next_path)
             return
         if prev_request:
             if self.manual_history:
@@ -3018,7 +3096,7 @@ class Engine:
                     self.manual_queue.insert(0, self.manual_source)
                 LOG.info("Manual previous: %s", prev_path)
                 self._release_manual(renderer, stop=False)
-                self._start_manual(renderer, prev_path)
+                self._start_manual_skipping(renderer, prev_path, backwards=True)
             return
         if pause_toggle:
             state, _uri = self._state_and_uri(renderer)
@@ -3077,7 +3155,7 @@ class Engine:
                             self.manual_history.append(self.manual_source)
                         LOG.info("Manual cast finished, playing next: %s", next_path)
                         self._release_manual(renderer, stop=False)
-                        self._start_manual(renderer, next_path)
+                        self._start_manual_skipping(renderer, next_path)
                     else:
                         if self.manual_queue:
                             LOG.info("Manual cast stopped before track end; clearing queued tracks")
@@ -3091,8 +3169,18 @@ class Engine:
 
     # ── Default sink management ──────────────────────────────────────────
 
+    def _wants_compat_default(self) -> bool:
+        """True only while system audio can actually reach the renderer;
+        otherwise pointing apps at the null sink just silences them."""
+        return (
+            bool(self.settings.get("use_default_sink", True))
+            and self.settings.get("mode", "auto") in ("auto", "system")
+            and self.renderer is not None
+            and not self.compat_stopped
+        )
+
     def _apply_default_setting(self, mpris_names: Set[str]) -> None:
-        desired = bool(self.settings.get("use_default_sink", True))
+        desired = self._wants_compat_default()
         current = self.pulse.get_default_sink()
         if desired:
             if current and current not in (COMPAT_SINK, SILENT_SINK):
@@ -3120,18 +3208,24 @@ class Engine:
         self.status_detail = detail
 
     def _publish(self) -> None:
-        display: List[Tuple[str, str]] = [
-            (r.friendly_name, r.location) for r in self.renderers
+        def same_renderer(left: core.Renderer, right: core.Renderer) -> bool:
+            if left.udn and right.udn:
+                return left.udn == right.udn
+            return left.location == right.location
+
+        display_renderers: List[Tuple[str, core.Renderer]] = [
+            (renderer.friendly_name, renderer) for renderer in self.renderers
         ]
-        seen_keys = {r.udn or r.location for r in self.renderers}
-        seen_locations = {r.location for r in self.renderers}
         for renderer in self._remembered_renderers():
-            key = renderer.udn or renderer.location
-            if key in seen_keys or renderer.location in seen_locations:
+            if any(same_renderer(renderer, existing) for _name, existing in display_renderers):
                 continue
-            seen_keys.add(key)
-            seen_locations.add(renderer.location)
-            display.append((f"{renderer.friendly_name} (remembered)", renderer.location))
+            display_renderers.append(
+                (f"{renderer.friendly_name} (remembered)", renderer)
+            )
+        display: List[Tuple[str, str]] = [
+            (name, renderer.location) for name, renderer in display_renderers
+        ]
+        display_udns = tuple(renderer.udn or "" for _name, renderer in display_renderers)
         if self.manual_active:
             active_audio_properties = self._manual_audio_properties
         elif self.mpris_key is not None:
@@ -3162,6 +3256,10 @@ class Engine:
             cast_restart_available=self._cast_restart_available,
             renderers=tuple(display),
             renderer_location=self.renderer.location if self.renderer is not None else "",
+            renderer_udn=(
+                self.renderer.udn if self.renderer is not None else ""
+            ) or "",
+            renderer_udns=display_udns,
             searching=self.searching,
             compat_codec=self.settings.get("compat_codec", "flac"),
             compat_bitrate=self.settings.get("compat_bitrate", "192k"),
@@ -3199,6 +3297,7 @@ class Engine:
 
     def _clear_stop_suppressions(self) -> None:
         self.mpris_suppressed_key = None
+        self.mpris_stopped_bus = None
         self.compat_suppressed = False
         self.compat_suppressed_signature = None
         self.compat_inputs_signature = None
@@ -3244,10 +3343,31 @@ class Engine:
 
         with self._lock:
             pending_location = self._pending_renderer_location
+            pending_udn = self._pending_renderer_udn
             self._pending_renderer_location = None
+            self._pending_renderer_udn = None
         if pending_location is not None:
-            match = next((r for r in self.renderers if r.location == pending_location), None)
-            if match is not None and self.renderer is not None and self.renderer.location == pending_location:
+            if pending_udn:
+                match = next(
+                    (r for r in self.renderers if r.udn == pending_udn), None
+                )
+            else:
+                match = next(
+                    (r for r in self.renderers if r.location == pending_location),
+                    None,
+                )
+            if match is not None:
+                pending_udn = match.udn or None
+            same_current = (
+                match is not None
+                and self.renderer is not None
+                and (
+                    (match.udn and match.udn == self.renderer.udn)
+                    if pending_udn
+                    else match.location == self.renderer.location
+                )
+            )
+            if same_current:
                 self._clear_stop_suppressions()
             else:
                 self._abort_casts()
@@ -3256,9 +3376,14 @@ class Engine:
                 if match is not None:
                     core._save_cached_location(match.location)
                     with self._lock:
-                        if self.settings.get("renderer_location") == pending_location:
-                            if self.settings.get("renderer_udn") != match.udn:
-                                self.settings["renderer_udn"] = match.udn
+                        if (self.settings.get("renderer_location") == pending_location
+                                and (pending_udn is None
+                                     or self.settings.get("renderer_udn") in (
+                                         None, "", pending_udn
+                                     ))):
+                            if (self.settings.get("renderer_udn")
+                                    != (match.udn or None)):
+                                self.settings["renderer_udn"] = match.udn or None
                                 save_settings(self.settings)
                     LOG.info('Renderer selected: "%s" at %s', match.friendly_name, match.location)
 
@@ -3286,6 +3411,7 @@ class Engine:
             self._cast_start_request = False
         if cast_start_request:
             self.mpris_suppressed_key = None
+            self.mpris_stopped_bus = None
             self.compat_suppressed = False
             self.compat_suppressed_signature = None
             if self.compat_stopped:
@@ -3296,30 +3422,75 @@ class Engine:
                     else:
                         self.pulse.move_other_inputs_to_compat(mpris_names)
             LOG.info("Start cast requested")
-        suppressed_names = set()
-        if self.mpris_suppressed_key is not None:
-            suppressed_names = self._mpris_names([
+        if self.mpris_stopped_bus is not None:
+            stopped_infos = [
                 info for info in infos
-                if info.get("key") == self.mpris_suppressed_key
-            ])
-        local_sink = (
-            self._local_output_sink(sink_indices) if suppressed_names else None
-        )
-        sink_inputs = self.pulse.route_mpris_inputs(
-            mpris_names, mode, sink_indices,
-            fallback_mpris_names=all_mpris_names - mpris_names if mode == "auto" else None,
-            local_names=suppressed_names or None,
-            local_sink=local_sink,
-        )
-        for info in infos:
-            info["direct_audio"] = not self._mpris_has_pulse_input(info, sink_inputs)
-
+                if info.get("bus") == self.mpris_stopped_bus
+            ]
+            if not stopped_infos:
+                self.mpris_stopped_bus = None
+            else:
+                current_key = next(
+                    (info.get("key") for info in stopped_infos if info.get("key")),
+                    None,
+                )
+                if current_key:
+                    self.mpris_suppressed_key = current_key
+        suppressed_names = set()
+        if self.mpris_suppressed_key is not None or self.mpris_stopped_bus is not None:
+            suppressed_infos = [
+                info for info in infos
+                if (
+                    self.mpris_suppressed_key is not None
+                    and info.get("key") == self.mpris_suppressed_key
+                ) or (
+                    self.mpris_stopped_bus is not None
+                    and info.get("bus") == self.mpris_stopped_bus
+                )
+            ]
+            suppressed_names = self._mpris_names(suppressed_infos)
+        # Apply default-sink changes before taking the sink-input snapshot so
+        # inputs moved to COMPAT_SINK are seen by this tick's compat poll.
         with self._lock:
             default_dirty = self._default_dirty
             self._default_dirty = False
+        was_wanted = self._default_wanted
+        wanted = self._wants_compat_default()
         if default_dirty or not self._default_initialized:
             self._apply_default_setting(mpris_names)
             self._default_initialized = True
+            self._default_wanted = wanted
+        elif was_wanted is None:
+            self._default_wanted = wanted
+        elif wanted != was_wanted:
+            self._apply_default_setting(mpris_names)
+            self._default_wanted = wanted
+        offline = self.renderer is None
+        use_default = bool(self.settings.get("use_default_sink", True))
+        # Sinks that nothing is going to stream: move their apps back.
+        dead_sinks: Set[str] = set()
+        if offline:
+            dead_sinks.add(SILENT_SINK)
+        if not wanted and (was_wanted or (use_default and (offline or mode == "bitperfect"))):
+            dead_sinks.add(COMPAT_SINK)
+        local_sink = (
+            self._local_output_sink(sink_indices)
+            if suppressed_names or dead_sinks else None
+        )
+        if dead_sinks:
+            self.pulse.move_inputs_off_sinks(dead_sinks, local_sink, sink_indices=sink_indices)
+        if offline:
+            # No renderer: leave players audible on this computer.
+            sink_inputs = self.pulse.sink_inputs()
+        else:
+            sink_inputs = self.pulse.route_mpris_inputs(
+                mpris_names, mode, sink_indices,
+                fallback_mpris_names=all_mpris_names - mpris_names if mode == "auto" else None,
+                local_names=suppressed_names or None,
+                local_sink=local_sink,
+            )
+        for info in infos:
+            info["direct_audio"] = not self._mpris_has_pulse_input(info, sink_inputs)
 
         # Consume commands from the tray.
         with self._lock:
@@ -3331,6 +3502,7 @@ class Engine:
                 self.manual_pending = pending_manual[0]
                 self.manual_queue = list(pending_manual[1:])
                 self.manual_history = []
+                self._manual_next_failed = None
             if cancel_manual:
                 self.manual_pending = None
                 self.manual_queue = []
@@ -3371,7 +3543,9 @@ class Engine:
                 self._release_mpris(renderer, stop=False)
                 if self.manual_active:
                     self._release_manual(renderer, stop=False)
-                self._start_manual(renderer, path)
+                error = self._start_manual_skipping(renderer, path)
+                if error is not None:
+                    raise ManualSourceError(error)
             except Exception as exc:
                 LOG.warning("Manual cast failed: %s", exc)
                 self.manual_queue = []
@@ -3427,21 +3601,35 @@ class Engine:
         selected = None
         mstate = None
         if allow_mpris:
-            suppressed_is_playing = (
-                self.mpris_suppressed_key is not None
-                and any(
-                    info.get("key") == self.mpris_suppressed_key
+            if self.mpris_stopped_bus is not None:
+                # An explicit tray Stop cast suppresses this player until
+                # Start cast, including while paused or between tracks.
+                if any(
+                    info.get("bus") == self.mpris_stopped_bus
                     and info.get("status") == "Playing"
                     for info in infos
+                ):
+                    self._cast_restart_available = True
+            else:
+                suppressed_is_playing = (
+                    self.mpris_suppressed_key is not None
+                    and any(
+                        info.get("key") == self.mpris_suppressed_key
+                        and info.get("status") == "Playing"
+                        for info in infos
+                    )
                 )
-            )
-            if self.mpris_suppressed_key is not None and not suppressed_is_playing:
-                self.mpris_suppressed_key = None
-            if self.mpris_suppressed_key is not None and suppressed_is_playing:
-                self._cast_restart_available = True
+                if self.mpris_suppressed_key is not None and not suppressed_is_playing:
+                    self.mpris_suppressed_key = None
+                if self.mpris_suppressed_key is not None and suppressed_is_playing:
+                    self._cast_restart_available = True
             candidates = [
                 info for info in infos
                 if info.get("key") != self.mpris_suppressed_key
+                and (
+                    self.mpris_stopped_bus is None
+                    or info.get("bus") != self.mpris_stopped_bus
+                )
             ]
             selected, mstate = self._select_mpris(candidates)
 
@@ -3465,6 +3653,11 @@ class Engine:
                 elif compat_signature != self.compat_suppressed_signature:
                     self.compat_suppressed = False
                     self.compat_suppressed_signature = None
+            if self.compat_suppressed and compat_inputs:
+                # A renderer-side Stop or takeover released the stream;
+                # let the tray offer Start cast instead of leaving PC audio
+                # stranded on the compatibility sink with no controls.
+                self._cast_restart_available = True
             if compat_inputs:
                 self.compat_last_input = time.monotonic()
                 compat_now = not self.compat_suppressed and not self.compat_stopped
@@ -3509,6 +3702,7 @@ class Engine:
                     )
                     if cast_active and cast_stop_request:
                         self.mpris_suppressed_key = self.mpris_key
+                        self.mpris_stopped_bus = selected.get("bus")
                         self._release_mpris(renderer, stop=True)
                         cast_active = False
                         self._cast_restart_available = True
@@ -4034,6 +4228,7 @@ class TrayApp:
         self._renderer_searching = True
         self._renderer_no_selection: Optional[Gtk.RadioMenuItem] = None
         self.renderer_radio_items: Dict[str, Gtk.RadioMenuItem] = {}
+        self._renderer_radio_by_id: Dict[str, Gtk.RadioMenuItem] = {}
         placeholder = _icon_menu_item("Searching for DLNA devices...", "edit-find")
         placeholder.set_sensitive(False)
         self.renderer_menu.append(placeholder)
@@ -4150,23 +4345,13 @@ class TrayApp:
         self.set_manual_url_item = _icon_menu_item("Set manual discovery URL…", "insert-link")
         self.set_manual_url_item.connect("activate", self._on_set_manual_url)
         discovery_menu.append(self.set_manual_url_item)
-        self.add_renderer_item = _icon_menu_item("Add renderer URL…", "list-add")
-        self.add_renderer_item.connect("activate", self._on_add_renderer_url)
-        discovery_menu.append(self.add_renderer_item)
-        self.clear_remembered_item = _icon_menu_item("Clear remembered renderers", "edit-clear")
-        self.clear_remembered_item.connect("activate", self._on_clear_remembered)
-        discovery_menu.append(self.clear_remembered_item)
         self.discovery_menu_item = _icon_menu_item("Discovery", "edit-find")
         _set_menu_submenu(self.discovery_menu_item, discovery_menu)
 
-        system_menu = Gtk.Menu()
         self.notifications_item = _icon_check_item("Desktop notifications", "preferences-desktop-notification")
         self.notifications_item.connect("toggled", self._on_notifications_toggled)
-        system_menu.append(self.notifications_item)
         self.restore_sink_item = _icon_check_item("Restore previous output on quit", "audio-card")
         self.restore_sink_item.connect("toggled", self._on_restore_sink_toggled)
-        system_menu.append(self.restore_sink_item)
-        system_menu.append(Gtk.SeparatorMenuItem())
 
         delay_menu = Gtk.Menu()
         self.startup_delay_items: Dict[float, Gtk.RadioMenuItem] = {}
@@ -4183,10 +4368,7 @@ class TrayApp:
             self.startup_delay_items[value] = item
         delay_item = _icon_menu_item("Startup delay", "preferences-system-time")
         _set_menu_submenu(delay_item, delay_menu)
-        system_menu.append(delay_item)
-
-        self.system_menu_item = _icon_menu_item("System integration", "preferences-system")
-        _set_menu_submenu(self.system_menu_item, system_menu)
+        self.startup_delay_item = delay_item
 
         self.default_item = _icon_check_item("Use as system default output", "audio-card")
         self.default_item.connect("toggled", self._on_default_toggled)
@@ -4237,6 +4419,16 @@ class TrayApp:
         self.rediscover_item = _icon_menu_item("Rediscover renderer", "view-refresh")
         self.rediscover_item.connect("activate", lambda *_: self.engine.rediscover())
 
+        self.add_renderer_item = _icon_menu_item("Add renderer URL…", "list-add")
+        self.add_renderer_item.connect("activate", self._on_add_renderer_url)
+        self.clear_remembered_item = _icon_menu_item("Clear remembered renderers", "edit-clear")
+        self.clear_remembered_item.connect("activate", self._on_clear_remembered)
+        self._renderer_actions = (
+            Gtk.SeparatorMenuItem(), self.rediscover_item,
+            self.add_renderer_item, self.clear_remembered_item,
+        )
+        self._append_renderer_actions(self.renderer_menu)
+
         self.log_item = _icon_menu_item("Open log file", "text-x-generic")
         self.log_item.connect("activate", self._on_open_log)
 
@@ -4247,14 +4439,6 @@ class TrayApp:
         self.quit_item = _icon_menu_item("Quit", "application-exit")
         self.quit_item.connect("activate", lambda *_: self.quit())
 
-        cast_menu = Gtk.Menu()
-        cast_menu.append(self.cast_item)
-        cast_menu.append(self.cast_folder_item)
-        cast_menu.append(Gtk.SeparatorMenuItem())
-        cast_menu.append(self.manual_auto_item)
-        self.cast_menu_item = _icon_menu_item("Cast", "audio-x-generic")
-        _set_menu_submenu(self.cast_menu_item, cast_menu)
-
         self.force_unity_item = _icon_check_item("Force 100% renderer volume (bit-perfect)")
         self.force_unity_item.set_tooltip_text(
             "Only enable with safe, independent hardware volume control. "
@@ -4262,22 +4446,31 @@ class TrayApp:
         )
         self.force_unity_item.connect("toggled", self._on_force_unity_toggled)
 
+        log_menu = Gtk.Menu()
+        log_menu.append(self.log_item)
+        log_menu.append(self.clear_log_item)
+        log_menu.append(Gtk.SeparatorMenuItem())
+        log_menu.append(self.log_file_item)
+        self.log_menu_item = _icon_menu_item("Log", "text-x-generic")
+        _set_menu_submenu(self.log_menu_item, log_menu)
+
+        # Set-once options, grouped: audio, behaviour, startup, advanced.
         settings_menu = Gtk.Menu()
-        settings_menu.append(self.mode_menu_item)
-        settings_menu.append(self.compat_menu_item)
-        settings_menu.append(self.force_unity_item)
-        settings_menu.append(self.discovery_menu_item)
-        settings_menu.append(self.system_menu_item)
-        settings_menu.append(Gtk.SeparatorMenuItem())
-        settings_menu.append(self.default_item)
-        settings_menu.append(self.autostart_item)
-        settings_menu.append(Gtk.SeparatorMenuItem())
-        settings_menu.append(self.log_file_item)
-        settings_menu.append(self.clear_log_item)
+        for item in (
+            self.default_item, self.restore_sink_item,
+            self.force_unity_item, self.compat_menu_item,
+            Gtk.SeparatorMenuItem(),
+            self.manual_auto_item, self.notifications_item,
+            Gtk.SeparatorMenuItem(),
+            self.autostart_item, self.startup_delay_item,
+            Gtk.SeparatorMenuItem(),
+            self.discovery_menu_item, self.log_menu_item,
+        ):
+            settings_menu.append(item)
         self.settings_menu_item = _icon_menu_item("Settings", "preferences-system")
         _set_menu_submenu(self.settings_menu_item, settings_menu)
 
-        # Full menu: now playing, controls, then grouped application actions.
+        # Full menu: now playing, controls, then everyday actions on top.
         self.menu.append(self.detail_item)
         self.menu.append(self.properties_item)
         self.menu.append(self.status_item)
@@ -4290,12 +4483,13 @@ class TrayApp:
         self.menu.append(self.stop_item)
         self.post_controls_separator = Gtk.SeparatorMenuItem()
         self.menu.append(self.post_controls_separator)
-        self.menu.append(self.renderer_item)
-        self.menu.append(self.cast_menu_item)
-        self.menu.append(self.settings_menu_item)
+        self.menu.append(self.cast_item)
+        self.menu.append(self.cast_folder_item)
         self.menu.append(Gtk.SeparatorMenuItem())
-        self.menu.append(self.rediscover_item)
-        self.menu.append(self.log_item)
+        self.menu.append(self.renderer_item)
+        self.menu.append(self.mode_menu_item)
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self.menu.append(self.settings_menu_item)
         self.menu.append(self.about_item)
         self.menu.append(Gtk.SeparatorMenuItem())
         self.menu.append(self.quit_item)
@@ -4355,9 +4549,10 @@ class TrayApp:
             item.set_no_show_all(True)
             item.hide()
             item.set_sensitive(False)
+        # controls_separator stays visible in the full menu so the header is
+        # always divided from the actions below it.
         for separator in (
-            self.controls_separator, self.post_controls_separator,
-            self.compact_controls_separator,
+            self.post_controls_separator, self.compact_controls_separator,
         ):
             separator.set_no_show_all(True)
             separator.hide()
@@ -4584,8 +4779,7 @@ class TrayApp:
                     item.set_sensitive(visible)
         any_controls = any(visibility)
         for separator in (
-            self.controls_separator, self.post_controls_separator,
-            self.compact_controls_separator,
+            self.post_controls_separator, self.compact_controls_separator,
         ):
             if separator.get_visible() != any_controls:
                 separator.set_visible(any_controls)
@@ -4711,16 +4905,26 @@ class TrayApp:
                     item = items.get(getattr(state, field))
                     if item is not None:
                         item.set_active(True)
+            if changed("mode"):
+                _set_menu_text(
+                    self.mode_menu_item,
+                    f"Mode: {MODE_SHORT_LABELS.get(state.mode, state.mode)}",
+                    dict(MODES).get(state.mode, state.mode),
+                )
             if changed("compat_codec"):
                 for item in self.compat_bitrate_items.values():
                     item.set_sensitive(state.compat_codec == "opus")
             if (state.renderers != self._renderer_entries
                     or (not state.renderers and state.searching != self._renderer_searching)):
                 self._rebuild_renderer_menu(
-                    state.renderers, state.renderer_location, state.searching
+                    state.renderers, state.renderer_location, state.searching,
+                    getattr(state, "renderer_udns", ()),
+                    getattr(state, "renderer_udn", ""),
                 )
-            elif changed("renderer_location"):
-                self._select_renderer_menu_location(state.renderer_location)
+            elif changed("renderer_location", "renderer_udn"):
+                self._select_renderer_menu_location(
+                    state.renderer_location, getattr(state, "renderer_udn", "")
+                )
             self._renderer_searching = state.searching
             renderer_label = (
                 f"Renderer: {state.renderer}" if state.renderer_location else "Renderer"
@@ -4938,19 +5142,43 @@ class TrayApp:
         self.renderer_menu.queue_resize()
         self.menu.queue_resize()
 
+    def _append_renderer_actions(self, menu: Gtk.Menu) -> None:
+        for item in getattr(self, "_renderer_actions", ()):
+            menu.append(item)
+            item.show()
+
+    def _detach_renderer_actions(self) -> None:
+        for item in getattr(self, "_renderer_actions", ()):
+            parent = item.get_parent()
+            if parent is not None:
+                parent.remove(item)
+
     def _rebuild_renderer_menu(
         self,
         renderers: Tuple[Tuple[str, str], ...],
         selected_location: str,
         searching: bool,
+        renderer_udns: Tuple[str, ...] = (),
+        selected_udn: str = "",
     ) -> None:
         self._renderer_entries = renderers
         self._renderer_searching = searching
         self.renderer_radio_items = {}
+        self._renderer_radio_by_id = {}
         self._renderer_no_selection = None
+        entries: List[Tuple[str, str, str]] = []
+        for index, entry in enumerate(renderers):
+            if len(entry) >= 3:
+                name, location, udn = entry[0], entry[1], entry[2]
+            else:
+                name, location = entry[0], entry[1]
+                udn = renderer_udns[index] if index < len(renderer_udns) else ""
+            entries.append((name, location, str(udn or "")))
         old_menu = self.renderer_menu
         renderer_mapped = old_menu is not None and old_menu.get_mapped()
         main_mapped = self.menu.get_mapped()
+        # Detach first: rebuilding must not destroy the action rows.
+        self._detach_renderer_actions()
         if old_menu is not None and not renderer_mapped and not main_mapped:
             # Reuse the closed menu (keeps DBusMenu hosts in sync).
             menu = old_menu
@@ -4959,7 +5187,7 @@ class TrayApp:
                 child.destroy()
         else:
             menu = Gtk.Menu()
-        if not renderers:
+        if not entries:
             placeholder = _icon_menu_item(
                 "Searching for DLNA devices..." if searching else "No DLNA devices found",
                 "edit-find",
@@ -4974,8 +5202,10 @@ class TrayApp:
             max_width = 0
         else:
             counts: Dict[str, int] = {}
-            for name, _location in renderers:
+            pair_counts: Dict[Tuple[str, str], int] = {}
+            for name, location, _udn in entries:
                 counts[name] = counts.get(name, 0) + 1
+                pair_counts[(name, location)] = pair_counts.get((name, location), 0) + 1
             # GTK will not deactivate the last active radio item. Keep an
             # invisible group member for the disconnected/unselected state.
             group = Gtk.RadioMenuItem()
@@ -4984,24 +5214,36 @@ class TrayApp:
             menu.append(group)
             self._renderer_no_selection = group
             max_width = 0
-            for name, location in renderers:
+            for name, location, udn in entries:
                 label = name
                 if counts.get(name, 0) > 1:
                     host = urllib.parse.urlsplit(location).netloc or location
                     label = f"{name} ({host})"
+                    if pair_counts.get((name, location), 0) > 1 and udn:
+                        label = f"{name} ({host}, {udn.split(':')[-1][:8]})"
                 item = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
                 item.set_use_underline(False)
                 _configure_menu_label(item, chars=56)
                 _set_menu_text(item, label, f"{name}\n{location}")
-                if location == selected_location:
+                selected = (
+                    bool(selected_udn) and udn == selected_udn
+                ) or (
+                    not selected_udn and location == selected_location
+                )
+                if selected:
                     item.set_active(True)
-                item.connect("toggled", self._on_renderer_toggled, location)
+                item.connect("toggled", self._on_renderer_toggled, location, udn)
                 menu.append(item)
+                # Keep the location key for callers that only know the URL;
+                # use the identity map when UDNs disambiguate duplicates.
                 self.renderer_radio_items[location] = item
+                identity = f"udn:{udn}" if udn else f"loc:{location}"
+                self._renderer_radio_by_id[identity] = item
                 item.show_all()
                 _min_width, natural_width = item.get_preferred_width()
                 max_width = max(max_width, natural_width)
             menu.show_all()
+        self._append_renderer_actions(menu)
         if max_width:
             menu.set_size_request(max_width + 16, -1)
         else:
@@ -5020,15 +5262,26 @@ class TrayApp:
                 )
         self._queue_menu_resize()
 
-    def _select_renderer_menu_location(self, location: str) -> None:
-        item = self.renderer_radio_items.get(location, self._renderer_no_selection)
+    def _select_renderer_menu_location(
+        self, location: str, udn: str = ""
+    ) -> None:
+        item = None
+        if udn:
+            item = getattr(self, "_renderer_radio_by_id", {}).get(f"udn:{udn}")
+        if item is None:
+            item = self.renderer_radio_items.get(location, self._renderer_no_selection)
         if item is not None:
             item.set_active(True)
 
-    def _on_renderer_toggled(self, widget: Gtk.CheckMenuItem, location: str) -> None:
+    def _on_renderer_toggled(
+        self, widget: Gtk.CheckMenuItem, location: str, udn: str = ""
+    ) -> None:
         if self._updating or not widget.get_active():
             return
-        self.engine.select_renderer(location)
+        if udn:
+            self.engine.select_renderer(location, udn)
+        else:
+            self.engine.select_renderer(location)
 
     def _on_autostart_toggled(self, widget: Gtk.CheckMenuItem) -> None:
         if self._updating:
