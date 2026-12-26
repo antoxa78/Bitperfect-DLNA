@@ -101,11 +101,144 @@ class RendererVolumePolicyTests(unittest.TestCase):
                 stream.return_value.stream_path = "/stream"
                 stream.return_value.mime = "audio/flac"
                 event.return_value.wait.return_value = True
+                soap.return_value = "<CurrentURI>http://127.0.0.1:12345/stream</CurrentURI>"
                 self.assertEqual(core.main(), 0)
                 self.assertEqual(
                     [c.args[2] for c in soap.call_args_list],
-                    (["SetVolume"] if enabled else []) + ["SetAVTransportURI", "Play", "Stop"],
+                    (["SetVolume"] if enabled else []) + ["SetAVTransportURI", "Play", "GetMediaInfo", "Stop"],
                 )
+                self.assertEqual(stream.call_args.kwargs["allowed_host"], "renderer.test")
+
+
+class CastOwnershipTests(unittest.TestCase):
+    def test_stop_only_when_current_uri_matches(self):
+        device = renderer()
+        ours = "http://source/track?a=1&b=2"
+        for response, should_stop in (
+            ("<CurrentURI>http://source/track?a=1&amp;b=2</CurrentURI>", True),
+            ("<CurrentURI>file:///other.flac</CurrentURI>", False),
+            ("<CurrentURI></CurrentURI>", False), ("", False),
+        ):
+            with self.subTest(response=response), patch.object(core, "soap_call", return_value=response) as soap:
+                core.stop_renderer_playback(device, ours)
+                self.assertEqual(any(c.args[2] == "Stop" for c in soap.call_args_list), should_stop)
+
+    def test_direct_file_cli_releases_other_playback_without_stop(self):
+        device = renderer()
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "test.flac"
+            source.write_bytes(b"fixture")
+            server = Mock(port=1234, track_path="/track/test.flac", size=7)
+            ours = "http://127.0.0.1:1234/track/test.flac"
+            for no_wait in (False, True):
+                args = ["cast-file", str(source)] + (["--no-wait"] if no_wait else [])
+                with self.subTest(no_wait=no_wait), \
+                        patch.object(sys, "argv", args), \
+                        patch.object(direct, "FileServer", return_value=server), \
+                        patch.object(direct, "probe_metadata", return_value={
+                            "title": "T", "artist": "", "album": "", "duration_ms": 10000,
+                        }), patch.object(core, "resolve_renderer", return_value=device), \
+                        patch.object(core, "local_ip_for", return_value="127.0.0.1"), \
+                        patch.object(direct.signal, "signal"), \
+                        patch.object(direct.cast_state, "write_override"), \
+                        patch.object(direct.cast_state, "clear_override") as clear, \
+                        patch.object(direct.time, "sleep"), \
+                        patch.object(direct.threading, "Event") as event, \
+                        patch.object(core, "renderer_current_uri", side_effect=[ours, "file:///other.flac"]), \
+                        patch.object(direct, "transport_state", return_value="PLAYING"), \
+                        patch.object(core, "soap_call") as soap, patch("sys.stdout", new=io.StringIO()):
+                    event.return_value.wait.side_effect = [False, False, True]
+                    self.assertEqual(direct.main(), 0)
+                    self.assertEqual([c.args[2] for c in soap.call_args_list], ["SetAVTransportURI", "Play"])
+                    clear.assert_called_once()
+                    server.shutdown.assert_called()
+
+    def test_direct_file_cli_interrupt_does_not_stop_unrelated_uri(self):
+        device = renderer()
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "test.flac"
+            source.write_bytes(b"fixture")
+            server = Mock(port=1234, track_path="/track/test.flac", size=7)
+            with patch.object(sys, "argv", ["cast-file", str(source)]), \
+                    patch.object(direct, "FileServer", return_value=server), \
+                    patch.object(direct, "probe_metadata", return_value={
+                        "title": "T", "artist": "", "album": "", "duration_ms": 10000,
+                    }), patch.object(core, "resolve_renderer", return_value=device), \
+                    patch.object(core, "local_ip_for", return_value="127.0.0.1"), \
+                    patch.object(direct.signal, "signal"), \
+                    patch.object(direct.cast_state, "write_override"), \
+                    patch.object(direct.cast_state, "clear_override"), \
+                    patch.object(direct.time, "sleep"), \
+                    patch.object(direct.threading, "Event") as event, \
+                    patch.object(core, "renderer_current_uri", return_value="file:///other.flac"), \
+                    patch.object(core, "soap_call") as soap, patch("sys.stdout", new=io.StringIO()):
+                event.return_value.wait.return_value = True
+                self.assertEqual(direct.main(), 0)
+                self.assertEqual([c.args[2] for c in soap.call_args_list], ["SetAVTransportURI", "Play"])
+
+
+    def test_pulse_cli_does_not_stop_new_renderer_source(self):
+        device = renderer()
+        ours = "http://127.0.0.1:1234/session.flac"
+        with patch.object(sys, "argv", ["pulse-cast"]), \
+                patch.object(core.shutil, "which", return_value="/usr/bin/tool"), \
+                patch.object(core, "resolve_renderer", return_value=device), \
+                patch.object(core, "PulseRouter") as pulse, \
+                patch.object(core, "StreamServer") as stream, \
+                patch.object(core, "local_ip_for", return_value="127.0.0.1"), \
+                patch.object(core.signal, "signal"), \
+                patch.object(core.threading, "Event") as event, \
+                patch.object(core, "renderer_current_uri", side_effect=[
+                    ours, "file:///other.flac", "file:///other.flac"
+                ]), patch.object(core, "soap_call") as soap, patch.object(core, "log"):
+            stream.return_value.port = 1234
+            stream.return_value.stream_path = "/session.flac"
+            stream.return_value.mime = "audio/flac"
+            event.return_value.wait.side_effect = [False, False, True]
+            self.assertEqual(core.main(), 0)
+            self.assertEqual([c.args[2] for c in soap.call_args_list], ["SetAVTransportURI", "Play"])
+            pulse.return_value.cleanup.assert_called_once()
+            stream.return_value.shutdown.assert_called_once()
+
+
+class StreamAccessTests(unittest.TestCase):
+    def test_stream_rejects_wrong_peer_and_path_without_starting_encoder(self):
+        with patch.object(core.socket, "getaddrinfo", return_value=[
+            (core.socket.AF_INET, core.socket.SOCK_STREAM, 6, "", ("192.0.2.1", 0)),
+        ]), patch.object(core.socket, "socket") as sock:
+            sock.return_value.getsockname.return_value = ("0.0.0.0", 1234)
+            server = core.StreamServer(0, "test.monitor", "flac", "192k", False, allowed_host="renderer.test")
+            second = core.StreamServer(0, "test.monitor", "flac", "192k", False, allowed_host="renderer.test")
+        self.assertNotEqual(server.stream_path, second.stream_path)
+        self.assertTrue(server.stream_path.endswith(".flac"))
+        server._spawn_encoder = Mock(return_value=Mock())
+        server._spawn_encoder.return_value.stdout.fileno.return_value = 9
+        server._terminate = Mock()
+        def request(method, path, ip):
+            conn = Mock()
+            conn.recv.return_value = f"{method} {path} HTTP/1.1\r\nHost: test\r\n\r\n".encode()
+            with patch.object(core.os, "read", return_value=b""), patch.object(core, "log"):
+                server._handle_client(conn, (ip, 55555))
+            return conn.sendall.call_args_list[0].args[0]
+
+        for method in ("GET", "HEAD"):
+            self.assertIn(b"403 Forbidden", request(method, server.stream_path, "192.0.2.99"))
+            self.assertIn(b"404 Not Found", request(method, "/", "192.0.2.1"))
+            self.assertIn(b"404 Not Found", request(method, second.stream_path, "192.0.2.1"))
+        server._spawn_encoder.assert_not_called()
+        self.assertIsNone(server.client_conn)
+        self.assertIn(b"200 OK", request("HEAD", server.stream_path, "192.0.2.1"))
+        server._spawn_encoder.assert_not_called()
+        self.assertIn(b"200 OK", request("GET", server.stream_path, "192.0.2.1"))
+        server._spawn_encoder.assert_called_once()
+        self.assertIsNone(server.client_conn)
+
+    def test_stream_does_not_open_socket_if_renderer_cannot_be_resolved(self):
+        with patch.object(core.socket, "getaddrinfo", return_value=[]), \
+                patch.object(core.socket, "socket") as sock:
+            with self.assertRaises(ValueError):
+                core.StreamServer(0, "test.monitor", "flac", "192k", False, allowed_host="renderer.test")
+            sock.assert_not_called()
 
 
 class EngineTests(unittest.TestCase):
@@ -163,6 +296,80 @@ class EngineTests(unittest.TestCase):
                             [c.args[2] for c in soap.call_args_list],
                             ["SetVolume"] if enabled else [],
                         )
+
+    def test_auto_unsupported_mpris_uses_compatibility_stream(self):
+        device = renderer()
+        self.settings["mode"] = "auto"
+        self.engine.monitor.poll.return_value = [{
+            "bus": "org.mpris.MediaPlayer2.spotify", "suffix": "spotify",
+            "identity": "Spotify", "status": "Playing",
+            "meta": {"xesam:url": "spotify:track:test", "xesam:title": "Track"},
+        }]
+        self.engine.pulse = outputs = app.PulseOutputs()
+        indices = {app.COMPAT_SINK: 10, app.SILENT_SINK: 11}
+        self.engine._default_initialized = True
+        self.engine._default_dirty = False
+        self.engine._legacy_checked = True
+        self.engine._get_renderer = Mock(return_value=device)
+        self.engine._external_override_active = Mock(return_value=False)
+        self.engine._state_and_uri = Mock(return_value=("STOPPED", ""))
+        self.engine._start_compat = Mock()
+        for initial_sink in (10, 11, 0):
+            with self.subTest(initial_sink=initial_sink):
+                inputs = [{"id": 7, "sink_index": initial_sink, "app": "Spotify", "media": "Track"}]
+                with patch.object(outputs, "ensure_sinks", return_value=indices), \
+                        patch.object(outputs, "_sink_inputs_locked", return_value=inputs), \
+                        patch.object(outputs, "pactl", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                    self.engine._tick()
+                self.assertEqual(inputs[0]["sink_index"], 10)
+                self.assertEqual(self.engine.status_text, "System audio (compatibility)")
+        self.assertEqual(self.engine._start_compat.call_count, 3)
+
+    def test_renderer_dhcp_reassignment_prefers_udn_and_updates_address(self):
+        original = renderer("http://192.0.2.12/device.xml", "uuid:old")
+        moved = renderer("http://192.0.2.33/device.xml", "uuid:old")
+        wrong = renderer(original.location, "uuid:different")
+        self.remember_selection(original)
+        with patch.object(core, "discover_renderers", return_value=[wrong, moved]):
+            self.assertEqual(self.engine._get_renderer(), moved)
+        self.assertEqual(self.settings["renderer_location"], moved.location)
+        self.assertEqual(self.settings["renderer_udn"], original.udn)
+
+    def test_renderer_direct_recovery_rejects_wrong_udn(self):
+        original = renderer("http://192.0.2.12/device.xml", "uuid:old")
+        wrong = renderer(original.location, "uuid:different")
+        self.remember_selection(original)
+        with patch.object(core, "discover_renderers", return_value=[wrong]), \
+                patch.object(core, "fetch_renderer", return_value=wrong):
+            self.assertIsNone(self.engine._get_renderer())
+        self.assertEqual(self.settings["renderer_udn"], original.udn)
+
+    def test_manual_discovery_rejects_changed_identity_until_reselected(self):
+        original = renderer("http://192.0.2.12/device.xml", "uuid:old")
+        wrong = renderer(original.location, "uuid:different")
+        self.remember_selection(original)
+        self.settings["discovery_method"] = "manual"
+        self.settings["manual_renderer_url"] = original.location
+        with patch.object(core, "fetch_renderer", return_value=wrong):
+            self.assertIsNone(self.engine._get_renderer())
+            self.assertEqual(self.settings["renderer_udn"], original.udn)
+            self.engine.set_manual_renderer_url(original.location)
+            self.engine.renderer_last_try = 0.0
+            self.assertEqual(self.engine._get_renderer(), wrong)
+            self.assertEqual(self.settings["renderer_udn"], wrong.udn)
+
+    def test_external_file_override_releases_when_other_uri_takes_over(self):
+        url = "http://source/track.flac"
+        self.engine._state_and_uri = Mock(return_value=("PLAYING", url))
+        with patch.object(app.cast_state, "read_override", return_value={
+            "mode": "file", "pid": 123, "url": url, "created": 0,
+        }), patch.object(app.cast_state, "pid_alive", return_value=True), \
+                patch.object(app.cast_state, "clear_override") as clear:
+            self.assertTrue(self.engine._external_override_active(renderer()))
+            clear.assert_not_called()
+            self.engine._state_and_uri.return_value = ("PLAYING", "file:///other.flac")
+            self.assertFalse(self.engine._external_override_active(renderer()))
+            clear.assert_called_once_with(123)
 
     def remember_selection(self, device):
         self.settings["renderer_location"] = device.location

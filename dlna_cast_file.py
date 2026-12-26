@@ -343,14 +343,8 @@ def transport_state(renderer: bridge.Renderer) -> str:
         return "UNKNOWN"
 
 
-def stop_playback(renderer: bridge.Renderer) -> None:
-    try:
-        bridge.soap_call(
-            renderer.avtransport_control, renderer.avtransport_type,
-            "Stop", {"InstanceID": "0"}, timeout=2.0,
-        )
-    except Exception:
-        pass
+def stop_playback(renderer: bridge.Renderer, expected_uri: str) -> None:
+    bridge.stop_renderer_playback(renderer, expected_uri)
 
 
 def normalize_input(raw: str) -> Optional[tuple]:
@@ -486,8 +480,18 @@ def main() -> int:
             print("Waiting for playback to finish…", flush=True)
 
         seen_active = False
+        seen_own_uri = False
         start_deadline = time.monotonic() + 8.0
         while not stop_event.wait(0.5):
+            current = bridge.renderer_current_uri(renderer)
+            if current == stream_url:
+                seen_own_uri = True
+            elif current and (seen_own_uri or time.monotonic() > start_deadline):
+                # The renderer switched to unrelated content. End our server
+                # and clear the override without sending Stop to that content.
+                finished = True
+                print("Renderer switched to another source.")
+                break
             if args.no_wait:
                 continue
             state = transport_state(renderer)
@@ -513,7 +517,7 @@ def main() -> int:
         if override_written and not (kind == "url" and started and finished):
             cast_state.clear_override(os.getpid())
         if started and not finished:
-            stop_playback(renderer)
+            stop_playback(renderer, stream_url)
         if server is not None:
             server.shutdown()
     return 0

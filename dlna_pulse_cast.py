@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import html
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -396,7 +398,40 @@ def start_renderer_playback(renderer: Renderer, stream_url: str, mime: str,
     })
 
 
-def stop_renderer_playback(renderer: Renderer) -> None:
+def renderer_current_uri(renderer: Renderer) -> Optional[str]:
+    """Read current transport URI; None means ownership could not be verified."""
+    try:
+        xml = soap_call(
+            renderer.avtransport_control, renderer.avtransport_type,
+            "GetMediaInfo", {"InstanceID": "0"}, timeout=2.0,
+        )
+        match = re.search(r"<(?:[\w.-]+:)?CurrentURI>([^<]*)</(?:[\w.-]+:)?CurrentURI>", xml)
+        if match:
+            value = html.unescape(match.group(1)).strip()
+            if value != "NOT_IMPLEMENTED":
+                return value
+    except Exception:
+        pass
+    # Some renderers implement position info but not media info.
+    try:
+        xml = soap_call(
+            renderer.avtransport_control, renderer.avtransport_type,
+            "GetPositionInfo", {"InstanceID": "0"}, timeout=2.0,
+        )
+        match = re.search(r"<(?:[\w.-]+:)?TrackURI>([^<]*)</(?:[\w.-]+:)?TrackURI>", xml)
+        if match:
+            value = html.unescape(match.group(1)).strip()
+            if value != "NOT_IMPLEMENTED":
+                return value
+    except Exception:
+        pass
+    return None
+
+
+def stop_renderer_playback(renderer: Renderer, expected_uri: str) -> None:
+    # Stop only our own session; a new URI or unreadable state is not ours.
+    if not expected_uri or renderer_current_uri(renderer) != expected_uri:
+        return
     try:
         soap_call(renderer.avtransport_control, renderer.avtransport_type, "Stop",
                   {"InstanceID": "0"}, timeout=2.0)
@@ -528,13 +563,24 @@ class PulseRouter:
 # ── HTTP live-stream server ───────────────────────────────────────────────────
 
 class StreamServer:
-    def __init__(self, port: int, monitor_source: str, codec: str, bitrate: str, verbose: bool):
+    def __init__(self, port: int, monitor_source: str, codec: str, bitrate: str, verbose: bool,
+                 *, allowed_host: str):
+        # Restrict system audio to the selected renderer. Resolve before
+        # opening a socket; never silently fall back to unrestricted access.
+        self.allowed_ips = {
+            item[4][0] for item in socket.getaddrinfo(
+                allowed_host, None, socket.AF_INET, socket.SOCK_STREAM
+            )
+        }
+        if not self.allowed_ips:
+            raise ValueError("renderer has no IPv4 address")
         self.monitor_source = monitor_source
         self.codec = codec
         self.bitrate = bitrate
         self.verbose = verbose
         self.mime = "audio/flac" if codec == "flac" else "audio/ogg"
-        self.stream_path = "/stream.flac" if codec == "flac" else "/stream.ogg"
+        extension = "flac" if codec == "flac" else "ogg"
+        self.stream_path = f"/stream/{secrets.token_urlsafe(18)}.{extension}"
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind(("0.0.0.0", port))
@@ -613,6 +659,10 @@ class StreamServer:
         proc: Optional[subprocess.Popen] = None
         registered = False
         try:
+            # Deny unselected clients before parsing or reserving a stream.
+            if addr[0] not in self.allowed_ips:
+                conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
             request = self._read_request(conn)
             if not request:
                 return
@@ -622,7 +672,7 @@ class StreamServer:
                 return
             method, target = parts[0].upper(), parts[1]
             path = urllib.parse.urlsplit(target).path
-            if path not in ("/", self.stream_path):
+            if path != self.stream_path:
                 conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 return
             if method == "HEAD":
@@ -769,6 +819,7 @@ def main() -> int:
     server: Optional[StreamServer] = None
     pulse = PulseRouter(args.sink, args.also_local, not args.no_switch_default)
     started_renderer = False
+    stream_url = ""
     stop_event = threading.Event()
 
     def request_stop(*_args):
@@ -778,24 +829,36 @@ def main() -> int:
     signal.signal(signal.SIGTERM, request_stop)
 
     try:
-        server = StreamServer(args.port, f"{args.sink}.monitor", args.codec, args.bitrate, args.verbose)
-        remote_host = urllib.parse.urlsplit(renderer.location).hostname or "127.0.0.1"
+        remote_host = urllib.parse.urlsplit(renderer.location).hostname
+        if not remote_host:
+            raise RuntimeError("renderer has no host")
+        server = StreamServer(
+            args.port, f"{args.sink}.monitor", args.codec, args.bitrate, args.verbose,
+            allowed_host=remote_host,
+        )
         local_ip = local_ip_for(remote_host)
         stream_url = f"http://{local_ip}:{server.port}{server.stream_path}"
 
         pulse.setup()
         pulse.move_existing_streams()
         server.start()
+        started_renderer = True
         start_renderer_playback(renderer, stream_url, server.mime,
                                 force_unity_gain=args.force_unity_gain)
-        started_renderer = True
 
         log(f"Renderer : {renderer.friendly_name} ({renderer.location})")
         log(f"Stream   : {stream_url} ({'Ogg FLAC' if args.codec == 'flac' else 'Ogg Opus ' + args.bitrate})")
         log(f"Sink     : {pulse.target_sink}" + ("" if args.no_switch_default else " (default)"))
         log("Casting laptop audio. Press Ctrl+C to stop and restore audio output.")
-        while not stop_event.wait(0.25):
-            pass
+        grace_until = time.monotonic() + 4.0
+        seen_own_uri = False
+        while not stop_event.wait(0.5):
+            current = renderer_current_uri(renderer)
+            if current == stream_url:
+                seen_own_uri = True
+            elif current and (seen_own_uri or time.monotonic() >= grace_until):
+                log("Renderer switched to another source; ending cast.")
+                break
     except Exception as exc:
         log(f"error: {exc}")
         return_code = 1
@@ -803,7 +866,7 @@ def main() -> int:
         return_code = 0
     finally:
         if started_renderer:
-            stop_renderer_playback(renderer)
+            stop_renderer_playback(renderer, stream_url)
         if server is not None:
             server.shutdown()
         pulse.cleanup()

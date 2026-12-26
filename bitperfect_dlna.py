@@ -748,25 +748,32 @@ class PulseOutputs:
         self, mpris_names: Set[str], mode: str,
         sink_indices: Optional[Dict[str, int]] = None,
         inputs: Optional[List[dict]] = None,
+        fallback_mpris_names: Optional[Set[str]] = None,
     ) -> Optional[List[dict]]:
         with self.lock:
             if sink_indices is None:
                 sink_indices = self.sink_index_map()
-            target_name = SILENT_SINK if mode in ("auto", "bitperfect") else COMPAT_SINK
-            target_idx = sink_indices.get(target_name)
             silent_idx = sink_indices.get(SILENT_SINK)
-            if target_idx is None:
-                return inputs
             if inputs is None:
                 inputs = self._sink_inputs_locked()
             for inp in inputs:
                 app = inp["app"].strip().lower()
                 is_mpris = self._is_mpris_app(app, mpris_names)
-                if not is_mpris and silent_idx is not None and inp["sink_index"] == silent_idx and target_name != SILENT_SINK:
-                    is_mpris = True
-                if not is_mpris:
+                on_silent = silent_idx is not None and inp["sink_index"] == silent_idx
+                if is_mpris:
+                    target_name = SILENT_SINK if mode in ("auto", "bitperfect") else COMPAT_SINK
+                elif mode == "auto" and fallback_mpris_names is not None and (
+                    on_silent or self._is_mpris_app(app, fallback_mpris_names)
+                ):
+                    # No castable URL: keep the stream audible through the
+                    # compatibility sink, including an input previously silenced.
+                    target_name = COMPAT_SINK
+                elif mode == "system" and on_silent:
+                    target_name = COMPAT_SINK
+                else:
                     continue
-                if inp["sink_index"] != target_idx:
+                target_idx = sink_indices.get(target_name)
+                if target_idx is not None and inp["sink_index"] != target_idx:
                     res = self.pactl("move-sink-input", str(inp["id"]), target_name)
                     if res.returncode == 0:
                         inp["sink_index"] = target_idx
@@ -1310,12 +1317,16 @@ class Engine:
         url = url.strip()
         with self._lock:
             changed = self.settings.get("manual_renderer_url") != url
-            if url and self.settings.get("discovery_method") != "manual":
+            if url and (self.settings.get("discovery_method") != "manual"
+                        or self.settings.get("renderer_udn")):
                 changed = True
             if changed:
                 self.settings["manual_renderer_url"] = url
                 if url:
                     self.settings["discovery_method"] = "manual"
+                    # Explicit URL entry is a new user selection.
+                    self.settings["renderer_location"] = url
+                    self.settings["renderer_udn"] = None
                 elif self.settings.get("discovery_method") == "manual":
                     self.settings["discovery_method"] = "ssdp"
                 save_settings(self.settings)
@@ -1485,7 +1496,10 @@ class Engine:
     def select_renderer(self, location: str) -> None:
         with self._lock:
             changed = False
-            if self.settings.get("renderer_location") != location:
+            if self.settings.get("renderer_location") != location or any(
+                r.location == location and r.udn != self.settings.get("renderer_udn")
+                for r in self.renderers
+            ):
                 self.settings["renderer_location"] = location
                 self.settings["renderer_udn"] = None
                 changed = True
@@ -1509,15 +1523,10 @@ class Engine:
         if location or udn:
             # Remembered descriptions are menu entries, not proof that a
             # device is online. Only choose freshly fetched descriptions.
-            if location:
-                for renderer in renderers:
-                    if renderer.location == location:
-                        return renderer
             if udn:
-                for renderer in renderers:
-                    if renderer.udn == udn:
-                        return renderer
-            return None
+                # A DHCP address can be reused by a different renderer.
+                return next((r for r in renderers if r.udn == udn), None)
+            return next((r for r in renderers if r.location == location), None)
         if method == "cached_first":
             cached = core._load_cached_location()
             if cached:
@@ -1564,6 +1573,9 @@ class Engine:
             try:
                 renderer = core.fetch_renderer(url, timeout=max(2.0, timeout))
                 self._remember_renderer(renderer)
+                if udn and renderer.udn != udn:
+                    LOG.warning("Selected renderer identity mismatch at %s; ignoring", url)
+                    continue
                 return renderer
             except Exception as exc:
                 LOG.debug("Direct fetch of %s failed: %s", url, exc)
@@ -1594,6 +1606,8 @@ class Engine:
                 renderer = core.fetch_renderer(manual_url, timeout=fetch_timeout)
                 renderers = [renderer]
                 self._remember_renderer(renderer)
+                if location == manual_url and udn and renderer.udn != udn:
+                    raise RuntimeError("manual renderer identity changed; reselect the device")
                 with self._lock:
                     if (self.settings.get("renderer_location") != renderer.location
                             or self.settings.get("renderer_udn") != (renderer.udn or None)):
@@ -1664,9 +1678,14 @@ class Engine:
             self._notify("Renderer connected", chosen.friendly_name)
         core._save_cached_location(chosen.location)
         with self._lock:
-            if self.settings.get("renderer_location"):
-                if self.settings.get("renderer_udn") != chosen.udn:
-                    self.settings["renderer_udn"] = chosen.udn
+            # Persist a moved device's new address only if the selection has
+            # not changed while discovery was in flight.
+            if (location or udn) and (
+                self.settings.get("renderer_location"), self.settings.get("renderer_udn")
+            ) == (location, udn):
+                if (location, udn) != (chosen.location, chosen.udn or None):
+                    self.settings["renderer_location"] = chosen.location
+                    self.settings["renderer_udn"] = chosen.udn or None
                     save_settings(self.settings)
         LOG.info('Renderer: "%s" at %s', chosen.friendly_name, chosen.location)
         return self.renderer
@@ -2299,16 +2318,27 @@ class Engine:
         if not data:
             return False
         mode = str(data.get("mode") or "")
-        pid = int(data.get("pid") or 0)
+        try:
+            pid = int(data.get("pid") or 0)
+        except (TypeError, ValueError):
+            return False
         url = str(data.get("url") or "")
         try:
             age = time.time() - float(data.get("created") or 0)
         except (TypeError, ValueError):
             age = 0.0
         if mode == "file":
-            if cast_state.pid_alive(pid):
+            if not cast_state.pid_alive(pid):
+                cast_state.clear_override(pid)
+                return False
+            try:
+                state, uri = self._state_and_uri(renderer)
+            except Exception:
+                return True  # Cannot establish ownership while offline.
+            if age < 4.0 or not uri or uri == url:
                 return True
-            cast_state.clear_override()
+            # A still-running CLI process no longer owns the renderer.
+            cast_state.clear_override(pid)
             return False
         if mode == "url":
             try:
@@ -2369,10 +2399,14 @@ class Engine:
     def _start_compat(self, renderer: core.Renderer) -> None:
         codec = self.settings.get("compat_codec", "flac")
         bitrate = self.settings.get("compat_bitrate", "192k")
-        server = core.StreamServer(0, f"{COMPAT_SINK}.monitor", codec, bitrate, False)
+        remote_host = urllib.parse.urlsplit(renderer.location).hostname
+        if not remote_host:
+            raise RuntimeError("renderer has no host")
+        server = core.StreamServer(
+            0, f"{COMPAT_SINK}.monitor", codec, bitrate, False, allowed_host=remote_host
+        )
         server.start()
         try:
-            remote_host = urllib.parse.urlsplit(renderer.location).hostname or "127.0.0.1"
             ip = core.local_ip_for(remote_host)
             url = f"http://{ip}:{server.port}{server.stream_path}"
             self._ensure_volume(renderer)
@@ -3031,17 +3065,27 @@ class Engine:
         LOG.debug("MPRIS poll: %s", [
             (p.get("suffix"), p.get("status"), p.get("key")) for p in infos
         ])
-        mpris_names: Set[str] = set()
-        for p in raw_players:
-            for candidate in (p.get("suffix"), p.get("identity")):
-                text = str(candidate or "").strip().lower()
-                if text:
-                    mpris_names.add(text)
-                    mpris_names.add(PulseOutputs._norm_app(text))
-        mpris_names.discard("")
+        def player_names(players: List[dict]) -> Set[str]:
+            names: Set[str] = set()
+            for p in players:
+                for candidate in (p.get("suffix"), p.get("identity")):
+                    name = str(candidate or "").strip().lower()
+                    if name:
+                        names.add(name)
+                        names.add(PulseOutputs._norm_app(name))
+            names.discard("")
+            return names
 
+        all_mpris_names = player_names(raw_players)
         mode = self.settings.get("mode", "auto")
-        sink_inputs = self.pulse.route_mpris_inputs(mpris_names, mode, sink_indices)
+        mpris_names = (
+            player_names([p for p in infos if p.get("normalized") is not None])
+            if mode == "auto" else all_mpris_names
+        )
+        sink_inputs = self.pulse.route_mpris_inputs(
+            mpris_names, mode, sink_indices,
+            fallback_mpris_names=all_mpris_names - mpris_names if mode == "auto" else None,
+        )
         for info in infos:
             info["direct_audio"] = not self._mpris_has_pulse_input(info, sink_inputs)
 

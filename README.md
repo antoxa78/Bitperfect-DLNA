@@ -60,7 +60,9 @@ It starts a temporary HTTP server on the laptop (with Range support for
 seeking), discovers the renderer via SSDP (or pass `--location
 http://<renderer-ip>:49494/device.xml`), sends the file URL and metadata,
 preserves the renderer’s existing volume and mute state, and exits when
-playback ends or on Ctrl+C. FLAC, WAV, MP3, AAC, OGG/Opus, APE, WavPack and DSF/DFF are served
+playback ends or on Ctrl+C. If another controller takes over the renderer,
+the process releases its own cast without stopping that new playback.
+FLAC, WAV, MP3, AAC, OGG/Opus, APE, WavPack and DSF/DFF are served
 with their original extension and MIME type. It also accepts `http(s)` stream
 URLs and `file:` URIs. The optional `--force-unity-gain` flag sets the
 renderer volume to 100 at cast start but never unmutes it. Enable it only
@@ -85,7 +87,9 @@ unifies the player bridges, direct file casting and system-audio fallback:
   DeaDBeeF, VLC, Strawberry, ...), its original file/stream is cast
   bit-perfectly; otherwise audio sent to the virtual
   **Bitperfect_DLNA_Compat** PulseAudio sink is streamed as a live
-  compatibility stream (not bit-perfect).
+  compatibility stream (not bit-perfect). MPRIS sources with no usable
+  file/HTTP(S) URL (such as Spotify URIs) are routed to the compatibility
+  sink rather than muted in the silent sink.
 * **Compatibility stream**: choose FLAC (lossless) or Opus, and the Opus
   bitrate (96–320 kbps); changes restart an active compatibility stream.
 * **Auto-stop manual cast**: release a manually cast file automatically when
@@ -121,8 +125,10 @@ unifies the player bridges, direct file casting and system-audio fallback:
   track information, audio properties, and the current device.
 * **Renderer** submenu: lists every discovered DLNA renderer plus remembered
   devices so another one can be selected; the choice is remembered in
-  settings and displayed in the parent menu row. Device tooltips include
-  the full name and description URL.
+  settings and displayed in the parent menu row. When a selected device
+  changes its DHCP address, its UPnP UDN (unique device identifier) is used
+  to find it rather than silently switching to another device at the old IP.
+  Device tooltips include the full name and description URL.
 * **Settings** submenu: groups **Mode**, **Compatibility stream** (FLAC/Opus
   and Opus bitrate), **Force 100% renderer volume (bit-perfect)** (off by
   default; changes volume at cast start/restore but preserves mute), **Discovery** (SSDP/cached/manual method, scan timeout,
@@ -183,7 +189,11 @@ and streams the sink's monitor source as lossless Ogg FLAC over HTTP. Use
 `--codec opus --bitrate 192k` for lower bandwidth, `--no-switch-default` to
 only create the sink and route apps manually, or `--location
 http://<renderer-ip>:49494/device.xml` if SSDP discovery is blocked. Ctrl+C
-stops casting and restores the previous default sink.
+stops casting and restores the previous default sink. If another controller
+takes over the renderer, the CLI leaves that playback alone. Live system
+audio is served only to the selected renderer's resolved IPv4 address(es)
+and a random per-session stream URL. This is LAN access control, not
+encryption; use a trusted local network.
 
 DLNA volume and mute are applied digitally by the player. The direct file
 path is bit-perfect only at volume 100 / unmuted; use an independent hardware
