@@ -1,3 +1,14 @@
+bitperfect-dlna (1.1.0~beta4) beta; urgency=medium
+
+  * Restore the local default sink and move inputs off virtual sinks while
+    the renderer plays external content or suppresses a compatibility cast,
+    keeping PC audio audible instead of stranding it on an unused cast sink.
+  * Move optional gir1.2-xapp-1.0 to Recommends so installation works on
+    systems without the XApp typelib while retaining tray-menu fallback.
+  * Remove unused Engine compatibility methods and manual_path state.
+
+ -- Anton <anton.b1978@gmail.com>  Sat, 26 Dec 2026 19:42:00 +0200
+
 bitperfect-dlna (1.1.0~beta3) beta; urgency=medium
 
   * Serve the live FLAC compatibility stream as audio/ogg with an .ogg URL,
