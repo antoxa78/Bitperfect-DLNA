@@ -2,6 +2,7 @@ import copy
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -209,6 +210,93 @@ class EngineTests(unittest.TestCase):
         self.engine._release_mpris(device, stop=True)
         self.engine._release_compat(device, stop=True)
         self.engine._call.assert_not_called()
+
+    def test_direct_alsa_mpris_player_is_muted_via_mpris_volume(self):
+        self.engine.monitor.set_volume.return_value = True
+        info = {
+            "bus": "org.mpris.MediaPlayer2.rustradio",
+            "suffix": "rustradio",
+            "identity": "Rust Radio",
+            "volume": 1.0,
+        }
+        self.engine._mute_mpris_local_output(info)
+        self.engine.monitor.set_volume.assert_called_once_with(
+            "org.mpris.MediaPlayer2.rustradio", 0.0
+        )
+        self.assertEqual(
+            self.engine.mpris_muted_bus, "org.mpris.MediaPlayer2.rustradio"
+        )
+        self.assertEqual(self.engine.mpris_muted_volume, 1.0)
+        # Polling the now-muted player must not overwrite the saved volume.
+        self.engine._mute_mpris_local_output({**info, "volume": 0.0})
+        self.assertEqual(self.engine.monitor.set_volume.call_count, 1)
+        self.engine._restore_mpris_local_mute()
+        self.engine.monitor.set_volume.assert_called_with(
+            "org.mpris.MediaPlayer2.rustradio", 1.0
+        )
+        self.assertIsNone(self.engine.mpris_muted_bus)
+
+    def test_local_mpris_mute_leaves_zero_and_unknown_untouched(self):
+        bus = "org.mpris.MediaPlayer2.rustradio"
+        self.engine.monitor.set_volume.return_value = True
+        for info in (
+            {"bus": bus},
+            *({"bus": bus, "volume": value} for value in (
+                0.0, None, "invalid", -0.2, float("nan"), float("inf"), True
+            )),
+        ):
+            with self.subTest(info=info):
+                self.engine._mute_mpris_local_output(info)
+                self.engine._restore_mpris_local_mute()
+                self.assertIsNone(self.engine.mpris_muted_bus)
+                self.assertIsNone(self.engine.mpris_muted_volume)
+                self.engine.monitor.set_volume.assert_not_called()
+
+    def test_local_mpris_mute_restores_exact_positive_volume(self):
+        bus = "org.mpris.MediaPlayer2.test"
+        self.engine.monitor.set_volume.return_value = True
+        for initial in (0.35, 1.0, 1.25):
+            with self.subTest(initial=initial):
+                self.engine.monitor.set_volume.reset_mock()
+                self.engine._mute_mpris_local_output({"bus": bus, "volume": initial})
+                self.engine._mute_mpris_local_output({"bus": bus, "volume": 0.0})
+                self.assertEqual(self.engine.mpris_muted_volume, initial)
+                self.engine._restore_mpris_local_mute()
+                self.engine._restore_mpris_local_mute()
+                self.assertEqual(
+                    [c.args for c in self.engine.monitor.set_volume.call_args_list],
+                    [(bus, 0.0), (bus, initial)],
+                )
+                self.assertIsNone(self.engine.mpris_muted_volume)
+
+    def test_local_mpris_mute_failure_does_not_restore_guessed_volume(self):
+        bus = "org.mpris.MediaPlayer2.test"
+        self.engine.monitor.set_volume.return_value = False
+        self.engine._mute_mpris_local_output({"bus": bus, "volume": 0.35})
+        self.engine._restore_mpris_local_mute()
+        self.engine.monitor.set_volume.assert_called_once_with(bus, 0.0)
+        self.assertIsNone(self.engine.mpris_muted_bus)
+
+    def test_local_mpris_switch_to_unknown_player_restores_only_previous(self):
+        bus = "org.mpris.MediaPlayer2.first"
+        self.engine.monitor.set_volume.return_value = True
+        self.engine._mute_mpris_local_output({"bus": bus, "volume": 0.35})
+        self.engine._mute_mpris_local_output({"bus": "org.mpris.MediaPlayer2.next"})
+        self.engine._restore_mpris_local_mute()
+        self.assertEqual(
+            [c.args for c in self.engine.monitor.set_volume.call_args_list],
+            [(bus, 0.0), (bus, 0.35)],
+        )
+
+    def test_mpris_pulse_input_detection(self):
+        info = {"suffix": "rustradio", "identity": "Rust Radio"}
+        self.assertTrue(app.Engine._mpris_has_pulse_input(
+            info, [{"app": "rust-radio"}]
+        ))
+        self.assertFalse(app.Engine._mpris_has_pulse_input(
+            info, [{"app": "firefox"}]
+        ))
+        self.assertFalse(app.Engine._mpris_has_pulse_input(info, []))
 
     def test_active_cast_cleanup_stops_once(self):
         device = renderer()
@@ -1300,7 +1388,7 @@ class LoggingTests(unittest.TestCase):
 
 
 class TrayIconTests(unittest.TestCase):
-    def test_only_default_app_tray_icons_are_bundled(self):
+    def test_app_and_tray_icon_sets_are_bundled(self):
         icon_name = app.APP_ICON_NAME
         expected = []
         for pixels in app.APP_ICON_SIZES:
@@ -1309,17 +1397,36 @@ class TrayIconTests(unittest.TestCase):
             pixbuf = app.GdkPixbuf.Pixbuf.new_from_file(str(icon_path))
             self.assertEqual((pixbuf.get_width(), pixbuf.get_height()), (pixels, pixels))
             expected.append(icon_path.relative_to(app.ICON_DIR).as_posix())
+        vector = app._app_icon_vector_file()
+        self.assertTrue(vector.is_file(), vector)
+        self.assertIn("<svg", vector.read_text(encoding="utf-8"))
+        expected.append(vector.relative_to(app.ICON_DIR).as_posix())
+        for state in app.TRAY_ICON_STATES:
+            symbolic = app._tray_icon_symbolic_file(state)
+            self.assertTrue(symbolic.is_file(), symbolic)
+            self.assertIn("<svg", symbolic.read_text(encoding="utf-8"))
+            expected.append(symbolic.relative_to(app.ICON_DIR).as_posix())
+            for dark_panel in (False, True):
+                for pixels in app.TRAY_ICON_SIZES:
+                    png_path = app._tray_icon_png_file(state, pixels, dark_panel)
+                    self.assertTrue(png_path.is_file(), png_path)
+                    pixbuf = app.GdkPixbuf.Pixbuf.new_from_file(str(png_path))
+                    self.assertEqual(
+                        (pixbuf.get_width(), pixbuf.get_height()), (pixels, pixels)
+                    )
+                    expected.append(png_path.relative_to(app.ICON_DIR).as_posix())
         bundled = sorted(
             path.relative_to(app.ICON_DIR).as_posix()
             for path in app.ICON_DIR.rglob("*")
             if path.is_file()
         )
         self.assertEqual(bundled, sorted(expected))
-        self.assertEqual(list(app.ICON_DIR.rglob("*.svg")), [])
         desktop_entry = (app.ICON_DIR.parent / "debian" / "bitperfect-dlna.desktop").read_text()
         self.assertIn(f"Icon={icon_name}", desktop_entry)
 
-        largest = app.GdkPixbuf.Pixbuf.new_from_file(str(app._app_icon_file(256)))
+        largest = app.GdkPixbuf.Pixbuf.new_from_file(
+            str(app._app_icon_file(max(app.APP_ICON_SIZES)))
+        )
         self.assertTrue(largest.get_has_alpha())
         pixels = largest.get_pixels()
         channels = largest.get_n_channels()
@@ -1334,7 +1441,36 @@ class TrayIconTests(unittest.TestCase):
         self.assertEqual(max(alphas), 255)
         self.assertGreater(sum(1 for alpha in alphas if alpha >= 200), 2000)
 
-    def test_install_user_icons_installs_png_sizes_and_removes_stale_svg(self):
+    def test_tray_state_icon_mapping(self):
+        base = app.UiState(
+            mode="auto", use_default_sink=True, renderer="Living room", status="Idle",
+        )
+        cases = (
+            ("idle", base),
+            ("connecting", replace(base, status="Starting…")),
+            ("connecting", replace(base, status="Waiting for renderer…")),
+            ("connecting", replace(base, status="Renderer busy — retrying…")),
+            ("connecting", replace(base, status="Renderer not found — retrying…")),
+            ("connecting", replace(base, searching=True)),
+            ("casting", replace(base, status="Playing on renderer")),
+            ("casting", replace(base, status="Direct playback")),
+            ("casting", replace(base, status="Bit-perfect — VLC")),
+            ("casting", replace(base, status="System audio (compatibility)")),
+            ("casting", replace(base, status="External cast active")),
+            ("paused", replace(base, status="Bit-perfect paused — VLC")),
+            ("paused", replace(
+                base, status="Direct playback", manual_active=True,
+                manual_playing=True, manual_paused=True,
+            )),
+            ("error", replace(base, status="Cast failed: renderer refused")),
+            ("error", replace(base, status="Error — retrying…")),
+            ("error", replace(base, status="Renderer unavailable — retrying…")),
+        )
+        for expected, state in cases:
+            with self.subTest(expected=expected, status=state.status, searching=state.searching):
+                self.assertEqual(app._tray_state_icon(state), expected)
+
+    def test_install_user_icons_installs_app_and_symbolic_icons(self):
         with tempfile.TemporaryDirectory() as tmp:
             hicolor = Path(tmp) / "icons" / "hicolor"
             stale_svg = hicolor / "scalable" / "apps" / f"{app.APP_ICON_NAME}.svg"
@@ -1351,7 +1487,12 @@ class TrayIconTests(unittest.TestCase):
                 self.assertEqual(
                     installed.read_bytes(), app._app_icon_file(pixels).read_bytes()
                 )
-            self.assertFalse(stale_svg.exists())
+            vector = app._app_icon_vector_file()
+            self.assertEqual(stale_svg.read_bytes(), vector.read_bytes())
+            for state in app.TRAY_ICON_STATES:
+                symbolic = app._tray_icon_symbolic_file(state)
+                installed = hicolor / "symbolic" / "apps" / symbolic.name
+                self.assertEqual(installed.read_bytes(), symbolic.read_bytes())
 
     def test_legacy_tray_icon_setting_is_removed_on_load(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1427,6 +1568,20 @@ class PulseOutputsTests(unittest.TestCase):
         self.assertIn(("move-sink-input", "11", "bitperfect_dlna_silent"), commands)
         self.assertEqual(len(commands), 3)
 
+    def test_mpris_set_volume_sets_property(self):
+        monitor = app.MprisMonitor.__new__(app.MprisMonitor)
+        monitor.bus = Mock()
+        self.assertTrue(monitor.set_volume(
+            "org.mpris.MediaPlayer2.rustradio", 0.0
+        ))
+        args = monitor.bus.call_sync.call_args.args
+        self.assertEqual(args[0], "org.mpris.MediaPlayer2.rustradio")
+        self.assertEqual(args[3], "Set")
+        self.assertEqual(
+            args[4].unpack(),
+            (app.PLAYER_IFACE, "Volume", 0.0),
+        )
+
     def test_mpris_poll_uses_get_all_for_player_properties(self):
         monitor = app.MprisMonitor.__new__(app.MprisMonitor)
         monitor.identity_cache = {}
@@ -1462,9 +1617,40 @@ class PulseOutputsTests(unittest.TestCase):
         self.assertEqual(players[0]["status"], "Playing")
         self.assertEqual(players[0]["position_us"], 123)
         self.assertEqual(players[0]["meta"], {"xesam:title": "Track"})
+        self.assertIsNone(players[0]["volume"])
         methods = [call[1] for call in calls]
         self.assertEqual(methods.count("GetAll"), 1)
         self.assertEqual(methods.count("Get"), 1)
+
+
+    def test_poll_and_track_info_preserve_known_or_unknown_mpris_volume(self):
+        bus = "org.mpris.MediaPlayer2.test"
+        monitor = app.MprisMonitor.__new__(app.MprisMonitor)
+        monitor.identity_cache = {bus: "Test"}
+        monitor.bus = Mock()
+        monitor.bus.call_sync.return_value.unpack.return_value = ([bus],)
+        metadata = {"xesam:url": "https://radio.test/stream"}
+        properties = {"PlaybackStatus": "Playing", "Metadata": metadata, "Position": 0}
+
+        for value, expected in ((0.0, 0.0), (0.35, 0.35), (1.25, 1.25),
+                                (None, None), ("invalid", None), (-1.0, None),
+                                (float("nan"), None), (float("inf"), None)):
+            for fallback in (False, True):
+                with self.subTest(value=value, fallback=fallback):
+                    def get(_bus, _interface, prop):
+                        if prop == "Volume" and value is None:
+                            raise OSError("Volume unavailable")
+                        return {**properties, "Volume": value}[prop]
+                    get_all = Mock(side_effect=OSError("GetAll unavailable")) if fallback else Mock(
+                        return_value={**properties, "Volume": value}
+                    )
+                    with patch.object(monitor, "_get_all", get_all), \
+                            patch.object(monitor, "_get", side_effect=get):
+                        players = monitor.poll()
+                    self.assertEqual(len(players), 1)
+                    self.assertEqual(players[0]["volume"], expected)
+                    info = app.Engine._parse_player(players[0])
+                    self.assertEqual(info["volume"], expected)
 
 
 class MetadataTests(unittest.TestCase):
@@ -1710,6 +1896,46 @@ class RendererMenuTests(unittest.TestCase):
         self.tray.engine.select_renderer.assert_not_called()
 
 
+class UnixSignalTests(unittest.TestCase):
+    def test_supports_glib_280_signal_add_full(self):
+        callback = Mock()
+        fake_add = Mock(return_value=11)
+        fake_unix = type("GLibUnix280", (), {"signal_add_full": fake_add})()
+        with patch.object(app, "GLibUnix", fake_unix):
+            self.assertEqual(app._add_unix_signal(signal.SIGTERM, callback), 11)
+        fake_add.assert_called_once_with(
+            app.GLib.PRIORITY_DEFAULT, signal.SIGTERM, callback
+        )
+
+    def test_prefers_signal_add(self):
+        callback = Mock()
+        fake_add = Mock(return_value=12)
+        fake_add_full = Mock()
+        fake_unix = type("GLibUnixNew", (), {
+            "signal_add": fake_add,
+            "signal_add_full": fake_add_full,
+        })()
+        with patch.object(app, "GLibUnix", fake_unix):
+            self.assertEqual(app._add_unix_signal(signal.SIGINT, callback), 12)
+        fake_add.assert_called_once_with(
+            app.GLib.PRIORITY_DEFAULT, signal.SIGINT, callback
+        )
+        fake_add_full.assert_not_called()
+
+    def test_falls_back_to_glib_unix_signal_add(self):
+        callback = Mock()
+        priority = app.GLib.PRIORITY_DEFAULT
+        fake_add = Mock(return_value=13)
+        fake_glib = type("GLib280", (), {
+            "PRIORITY_DEFAULT": priority,
+            "unix_signal_add": fake_add,
+        })()
+        with patch.object(app, "GLibUnix", object()), \
+                patch.object(app, "GLib", fake_glib):
+            self.assertEqual(app._add_unix_signal(signal.SIGINT, callback), 13)
+        fake_add.assert_called_once_with(priority, signal.SIGINT, callback)
+
+
 class TrayUiTests(unittest.TestCase):
     @staticmethod
     def label_text(item):
@@ -1736,11 +1962,13 @@ class TrayUiTests(unittest.TestCase):
 
     def setUp(self):
         # Real menu widgets with isolated tray backends and no running engine.
+        patcher = patch.object(app, "_add_unix_signal")
+        self.add_unix_signal = patcher.start()
+        self.addCleanup(patcher.stop)
         for patcher in (
             patch.object(app, "Engine"),
             patch.object(app, "XApp"),
             patch.object(app.AyatanaAppIndicator3.Indicator, "new"),
-            patch.object(app.GLibUnix, "signal_add"),
             patch.object(app, "autostart_enabled", return_value=False),
         ):
             patcher.start()
@@ -1753,6 +1981,15 @@ class TrayUiTests(unittest.TestCase):
             mode="auto", use_default_sink=True, renderer="Living room",
             status="Idle", renderer_location="http://renderer.test",
             renderers=(("Living room", "http://renderer.test"),),
+        )
+
+    def test_tray_registers_sigint_and_sigterm_handlers(self):
+        self.assertEqual(
+            [(call.args[0], call.args[1]) for call in self.add_unix_signal.call_args_list],
+            [
+                (signal.SIGINT, self.tray._signal_quit),
+                (signal.SIGTERM, self.tray._signal_quit),
+            ],
         )
 
     def test_force_unity_gain_menu_updates_and_toggles(self):
@@ -1802,6 +2039,60 @@ class TrayUiTests(unittest.TestCase):
         self.tray._apply_state(self.state)
         changed.assert_not_called()
         self.tray.indicator.set_title.assert_not_called()
+
+    def test_tray_icon_tracks_engine_state(self):
+        self.tray.status_icon = Mock()
+        self.tray.xapp_icon = Mock()
+        self.tray.indicator.reset_mock()
+        self.tray._apply_state(self.state)
+        self.tray.indicator.set_icon_full.assert_not_called()
+        self.tray.xapp_icon.set_icon_name.assert_not_called()
+        self.tray.status_icon.set_from_pixbuf.assert_not_called()
+
+        self.tray._apply_state(replace(self.state, status="Playing on renderer"))
+        self.tray.indicator.set_icon_full.assert_called_once_with(
+            "bitperfect-dlna-casting-symbolic",
+            f"{app.APP_NAME} — casting tray icon",
+        )
+        self.tray.xapp_icon.set_icon_name.assert_called_once_with(
+            "bitperfect-dlna-casting-symbolic"
+        )
+        self.tray.status_icon.set_from_pixbuf.assert_called_once()
+
+        self.tray.indicator.set_icon_full.reset_mock()
+        self.tray.xapp_icon.set_icon_name.reset_mock()
+        self.tray._apply_state(replace(
+            self.state, status="Playing on renderer", detail="Track 2",
+        ))
+        self.tray.indicator.set_icon_full.assert_not_called()
+        self.tray.xapp_icon.set_icon_name.assert_not_called()
+
+        self.tray._apply_state(replace(
+            self.state, status="Bit-perfect paused — VLC", manual_paused=True,
+        ))
+        self.tray.indicator.set_icon_full.assert_called_once_with(
+            "bitperfect-dlna-paused-symbolic",
+            f"{app.APP_NAME} — paused tray icon",
+        )
+        self.tray.xapp_icon.set_icon_name.assert_called_once_with(
+            "bitperfect-dlna-paused-symbolic"
+        )
+
+        self.tray.indicator.set_icon_full.reset_mock()
+        self.tray._apply_state(replace(self.state, status="Cast failed: boom"))
+        self.tray.indicator.set_icon_full.assert_called_once_with(
+            "bitperfect-dlna-error-symbolic",
+            f"{app.APP_NAME} — error tray icon",
+        )
+
+    def test_legacy_tray_pixbuf_uses_panel_colour_variant(self):
+        light = app._load_tray_pixbuf("casting", dark_panel=False)
+        dark = app._load_tray_pixbuf("casting", dark_panel=True)
+        self.assertIsNotNone(light)
+        self.assertIsNotNone(dark)
+        self.assertEqual((light.get_width(), light.get_height()), (24, 24))
+        self.assertEqual((dark.get_width(), dark.get_height()), (24, 24))
+        self.assertNotEqual(light.get_pixels(), dark.get_pixels())
 
     def test_playback_controls_are_hidden_when_unavailable(self):
         self.tray._apply_state(self.state)

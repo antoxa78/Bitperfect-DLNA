@@ -1,3 +1,33 @@
+bitperfect-dlna (1.0.8) stable; urgency=medium
+
+  * Remember the last used folder in the cast file and cast folder
+    choosers, and prevent multiple chooser dialogs from opening at once.
+  * Keep pactl output untranslated so PulseAudio parsing works under
+    non-English locales.
+  * Poll less frequently while idle to reduce wakeups and pactl spawns.
+
+ -- Anton <anton.b1978@gmail.com>  Fri, 25 Dec 2026 16:08:00 +0200
+
+bitperfect-dlna (1.0.7) stable; urgency=medium
+
+  * Mute direct-ALSA MPRIS players (such as Rust Radio in bit-perfect
+    mode) via MPRIS Volume=0 while casting directly, and restore their
+    previous volume when the cast ends. This prevents audio playing on
+    both the PC and the DLNA renderer when the source bypasses PulseAudio.
+
+ -- Anton <anton.b1978@gmail.com>  Fri, 25 Dec 2026 15:56:00 +0200
+
+bitperfect-dlna (1.0.6) stable; urgency=medium
+
+  * Fix startup crash on GLib 2.80 (Ubuntu 24.04 / Linux Mint 22) by
+    supporting GLibUnix.signal_add_full and GLib.unix_signal_add when
+    GLibUnix.signal_add is unavailable.
+  * Update the application icon set to the new artwork with scalable SVG,
+    additional hicolor sizes, and state-aware tray icons for idle,
+    connecting, casting, paused, and error states.
+
+ -- Anton <anton.b1978@gmail.com>  Fri, 25 Dec 2026 15:28:27 +0200
+
 bitperfect-dlna (1.0.5) stable; urgency=medium
 
   * Yield the renderer when local playback starts directly on the player

@@ -21,6 +21,7 @@ import fcntl
 import json
 import logging
 import logging.handlers
+import math
 import os
 import re
 import shutil
@@ -312,7 +313,7 @@ def guess_url_mime(url: str) -> str:
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.8"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -363,9 +364,12 @@ DISCOVERY_RETRY_INTERVALS = (2.0, 5.0, 10.0, 30.0, 60.0)
 
 STARTUP_DELAYS = (0.0, 3.0, 5.0, 10.0, 20.0, 30.0)
 APP_ICON_NAME = "bitperfect-dlna-app"
-APP_ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
+APP_ICON_SIZES = (16, 22, 24, 32, 48, 64, 128, 256, 512)
+TRAY_ICON_STATES = ("idle", "connecting", "casting", "paused", "error")
+TRAY_ICON_SIZES = (16, 22, 24, 32, 48, 64)
 ICON_DIR = Path(__file__).resolve().parent / "icons"
 ICON_THEME_DIR = ICON_DIR / "hicolor"
+TRAY_ICON_DIR = ICON_DIR / "tray"
 
 
 # ── Settings ──────────────────────────────────────────────────────────────────
@@ -389,6 +393,7 @@ DEFAULT_SETTINGS = {
     "restore_default_sink_on_quit": True,
     "log_file_enabled": True,
     "startup_delay": 0.0,
+    "last_cast_dir": None,
 }
 
 
@@ -639,9 +644,16 @@ class PulseOutputs:
 
     @staticmethod
     def pactl(*args: str) -> subprocess.CompletedProcess:
+        # The output is parsed, so keep its labels untranslated.
+        env = dict(os.environ)
+        lc_all = env.pop("LC_ALL", None)
+        if lc_all:
+            env["LC_CTYPE"] = lc_all
+        env["LC_MESSAGES"] = "C"
+        env.pop("LANGUAGE", None)
         try:
             return subprocess.run(
-                ["pactl", *args], text=True,
+                ["pactl", *args], text=True, env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5,
             )
         except Exception as exc:
@@ -862,6 +874,17 @@ class PulseOutputs:
 
 # ── MPRIS monitor ─────────────────────────────────────────────────────────────
 
+def known_mpris_volume(value) -> Optional[float]:
+    """Return a known finite nonnegative MPRIS volume, or None if unreadable."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        volume = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return volume if math.isfinite(volume) and volume >= 0.0 else None
+
+
 class MprisMonitor:
     def __init__(self):
         self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -886,6 +909,24 @@ class MprisMonitor:
             Gio.DBusCallFlags.NONE, 600, None,
         )
         return result.unpack()[0]
+
+    def set_volume(self, bus_name: str, volume: float) -> bool:
+        """Set an MPRIS player's Volume property (used to mute direct-ALSA
+        players that PulseAudio cannot route to the silent sink)."""
+        try:
+            self.bus.call_sync(
+                bus_name, MPRIS_PATH,
+                "org.freedesktop.DBus.Properties", "Set",
+                GLib.Variant("(ssv)", (
+                    PLAYER_IFACE, "Volume", GLib.Variant("d", float(volume)),
+                )),
+                GLib.VariantType("()"),
+                Gio.DBusCallFlags.NONE, 600, None,
+            )
+            return True
+        except Exception as exc:
+            LOG.debug("MPRIS Set Volume %.2f failed for %s: %s", volume, bus_name, exc)
+            return False
 
     def poll(self) -> List[dict]:
         try:
@@ -920,13 +961,19 @@ class MprisMonitor:
                 status = str(properties.get("PlaybackStatus") or "")
                 metadata = properties.get("Metadata") or {}
                 position = int(properties.get("Position") or 0)
+                volume_value = properties.get("Volume")
             except Exception:
                 try:
                     status = str(self._get(bus_name, PLAYER_IFACE, "PlaybackStatus"))
                     metadata = self._get(bus_name, PLAYER_IFACE, "Metadata") or {}
                     position = int(self._get(bus_name, PLAYER_IFACE, "Position") or 0)
+                    try:
+                        volume_value = self._get(bus_name, PLAYER_IFACE, "Volume")
+                    except Exception:
+                        volume_value = None
                 except Exception:
                     continue
+            volume = known_mpris_volume(volume_value)
             players.append({
                 "bus": bus_name,
                 "suffix": suffix,
@@ -934,6 +981,7 @@ class MprisMonitor:
                 "status": status,
                 "meta": metadata,
                 "position_us": position,
+                "volume": volume,
             })
         for name in list(self.identity_cache):
             if name not in live:
@@ -1035,6 +1083,8 @@ class UiState:
 
 class Engine:
     TICK_SECONDS = 0.35
+    # Nothing playing or casting: poll less to save wakeups and pactl spawns.
+    IDLE_TICK_SECONDS = 1.0
     RENDERER_FAILURE_GRACE_SECONDS = 10.0
 
     def __init__(self, on_state, on_notify=None):
@@ -1046,6 +1096,7 @@ class Engine:
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._next_wait = self.TICK_SECONDS
         self._lock = threading.Lock()
         self._pending_manual: Optional[List[str]] = None
         self._cancel_manual_request = False
@@ -1092,6 +1143,8 @@ class Engine:
         # paused instead of being auto-resumed.
         self.mpris_paused_by_source = False
         self.mpris_player_bus: Optional[str] = None
+        self.mpris_muted_bus: Optional[str] = None
+        self.mpris_muted_volume: Optional[float] = None
         self.mpris_hist: Optional[dict] = None
         self.mpris_seen_active = False
         # Set when playback is stopped on the renderer itself; prevents the
@@ -1385,6 +1438,12 @@ class Engine:
                 save_settings(self.settings)
                 LOG.info("Startup delay set to %.1fs", delay)
         self._wake.set()
+
+    def remember_cast_dir(self, folder: str) -> None:
+        with self._lock:
+            if self.settings.get("last_cast_dir") != folder:
+                self.settings["last_cast_dir"] = folder
+                save_settings(self.settings)
 
     def request_manual_files(self, paths: List[str]) -> None:
         paths = [p for p in paths if p]
@@ -1716,12 +1775,14 @@ class Engine:
             artist = ", ".join(str(x) for x in artist_value if str(x))
         else:
             artist = str(artist_value or "")
+        volume = known_mpris_volume(player.get("volume"))
         info = {
             "bus": player["bus"],
             "suffix": player["suffix"],
             "identity": player["identity"],
             "status": player["status"],
             "position_us": int(player.get("position_us") or 0),
+            "volume": volume,
             "metadata": {
                 "title": str(meta.get("xesam:title") or ""),
                 "artist": artist,
@@ -1774,7 +1835,50 @@ class Engine:
 
     # ── MPRIS casting ────────────────────────────────────────────────────
 
+    @staticmethod
+    def _mpris_has_pulse_input(info: dict, sink_inputs: List[dict]) -> bool:
+        names = set()
+        for candidate in (info.get("suffix"), info.get("identity")):
+            text = str(candidate or "").strip().lower()
+            if text:
+                names.add(PulseOutputs._norm_app(text))
+        names.discard("")
+        if not names:
+            return False
+        return any(
+            PulseOutputs._norm_app(str(inp.get("app") or "")) in names
+            for inp in (sink_inputs or [])
+        )
+
+    def _restore_mpris_local_mute(self) -> None:
+        bus = self.mpris_muted_bus
+        volume = self.mpris_muted_volume
+        self.mpris_muted_bus = None
+        self.mpris_muted_volume = None
+        if bus and volume is not None and self.monitor is not None:
+            if self.monitor.set_volume(bus, volume):
+                LOG.info("Restored local MPRIS volume for %s -> %.2f", bus, volume)
+
+    def _mute_mpris_local_output(self, info: dict) -> None:
+        bus = info.get("bus")
+        if not bus or self.mpris_muted_bus == bus:
+            return
+        self._restore_mpris_local_mute()
+        volume = known_mpris_volume(info.get("volume"))
+        # Never take ownership of a mute we did not create. If the volume
+        # is unknown, leave it alone rather than guess a restoration level.
+        if volume is None or volume == 0.0:
+            return
+        if self.monitor is not None and self.monitor.set_volume(bus, 0.0):
+            self.mpris_muted_bus = bus
+            self.mpris_muted_volume = volume
+            LOG.info(
+                "Muted local MPRIS output for %s while casting directly",
+                info.get("identity") or info.get("suffix") or bus,
+            )
+
     def _release_mpris(self, renderer: Optional[core.Renderer], stop: bool) -> None:
+        self._restore_mpris_local_mute()
         if stop and renderer is not None and self.mpris_key is not None:
             try:
                 self._call(renderer, "Stop", {"InstanceID": "0"}, timeout=2.0)
@@ -2871,6 +2975,7 @@ class Engine:
         self._clear_stop_suppressions()
 
     def _tick(self) -> None:
+        self._next_wait = self.TICK_SECONDS
         sink_indices = self.pulse.ensure_sinks()
 
         # Apply UI-triggered rediscovery / discovery-setting changes.
@@ -2937,6 +3042,8 @@ class Engine:
 
         mode = self.settings.get("mode", "auto")
         sink_inputs = self.pulse.route_mpris_inputs(mpris_names, mode, sink_indices)
+        for info in infos:
+            info["direct_audio"] = not self._mpris_has_pulse_input(info, sink_inputs)
 
         with self._lock:
             default_dirty = self._default_dirty
@@ -3113,6 +3220,14 @@ class Engine:
                 external = False
                 if selected is not None:
                     external = self._handle_mpris(renderer, selected, mstate or "") is True
+                    cast_active = (
+                        self.mpris_key is not None
+                        and selected.get("key") == self.mpris_key
+                    )
+                    if cast_active and selected.get("direct_audio"):
+                        self._mute_mpris_local_output(selected)
+                    else:
+                        self._restore_mpris_local_mute()
                     metadata = selected["metadata"]
                     title = metadata.get("title") or ""
                     artist = metadata.get("artist") or ""
@@ -3158,6 +3273,8 @@ class Engine:
                     except Exception:
                         pass
                 self._set_ui("Idle")
+                if not self.manual_active:
+                    self._next_wait = self.IDLE_TICK_SECONDS
         except Exception as exc:
             self._handle_renderer_error(exc)
         else:
@@ -3181,7 +3298,7 @@ class Engine:
                     LOG.exception("Unhandled engine tick error")
                     self._set_ui("Error — retrying…")
                     self._publish()
-                self._wake.wait(self.TICK_SECONDS)
+                self._wake.wait(self._next_wait)
                 self._wake.clear()
         finally:
             self._cleanup()
@@ -3216,33 +3333,90 @@ def _app_icon_file(pixels: int = max(APP_ICON_SIZES)) -> Path:
     )
 
 
+def _app_icon_vector_file() -> Path:
+    return ICON_THEME_DIR / "scalable" / "apps" / f"{APP_ICON_NAME}.svg"
+
+
+def _tray_icon_name(state: str) -> str:
+    if state not in TRAY_ICON_STATES:
+        state = "idle"
+    return f"bitperfect-dlna-{state}-symbolic"
+
+
+def _tray_icon_symbolic_file(state: str) -> Path:
+    return (
+        ICON_THEME_DIR
+        / "symbolic"
+        / "apps"
+        / f"{_tray_icon_name(state)}.svg"
+    )
+
+
+def _tray_icon_png_file(
+    state: str,
+    pixels: int = max(TRAY_ICON_SIZES),
+    dark_panel: bool = True,
+) -> Path:
+    if state not in TRAY_ICON_STATES:
+        state = "idle"
+    panel_dir = "for-dark-panel" if dark_panel else "for-light-panel"
+    return TRAY_ICON_DIR / panel_dir / str(pixels) / f"bitperfect-dlna-{state}.png"
+
+
+def _tray_state_icon(state: UiState) -> str:
+    """Map engine/UI state to one of the packaged tray icon states."""
+    status = (state.status or "").strip().lower()
+    if status.startswith(("cast failed", "error", "renderer unavailable")):
+        return "error"
+    if state.manual_paused or "paused" in status:
+        return "paused"
+    if status.startswith((
+        "starting", "waiting for renderer", "renderer busy", "renderer not found",
+    )):
+        return "connecting"
+    if state.manual_playing or status.startswith((
+        "playing on renderer", "direct playback", "bit-perfect", "system audio",
+        "external cast active",
+    )):
+        return "casting"
+    if state.searching:
+        return "connecting"
+    return "idle"
+
+
+def _install_icon_asset(src: Path, dst: Path) -> bool:
+    if not src.is_file():
+        return False
+    try:
+        content = src.read_bytes()
+        if not dst.exists() or dst.read_bytes() != content:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def install_user_icons() -> None:
-    """Install the bundled app icon into the user hicolor theme for hosts that
-    resolve icons by name (XApp/Cinnamon)."""
+    """Install the bundled app and symbolic tray icons into the user hicolor
+    theme for hosts that resolve icons by name (XApp/Cinnamon, AppIndicator)."""
     data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))
     hicolor_dir = data_home / "icons" / "hicolor"
     changed = False
     for pixels in APP_ICON_SIZES:
         src = _app_icon_file(pixels)
-        if not src.is_file():
-            continue
-        apps_dir = hicolor_dir / f"{pixels}x{pixels}" / "apps"
-        dst = apps_dir / src.name
-        try:
-            content = src.read_bytes()
-            if not dst.exists() or dst.read_bytes() != content:
-                apps_dir.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(content)
-                changed = True
-        except Exception:
-            pass
-    stale_svg = hicolor_dir / "scalable" / "apps" / f"{APP_ICON_NAME}.svg"
-    if stale_svg.exists():
-        try:
-            stale_svg.unlink()
-            changed = True
-        except Exception:
-            pass
+        dst = hicolor_dir / f"{pixels}x{pixels}" / "apps" / src.name
+        changed |= _install_icon_asset(src, dst)
+    vector = _app_icon_vector_file()
+    changed |= _install_icon_asset(
+        vector, hicolor_dir / "scalable" / "apps" / vector.name
+    )
+    for state in TRAY_ICON_STATES:
+        src = _tray_icon_symbolic_file(state)
+        changed |= _install_icon_asset(
+            src, hicolor_dir / "symbolic" / "apps" / src.name
+        )
     if changed and shutil.which("gtk-update-icon-cache"):
         try:
             subprocess.run(
@@ -3254,8 +3428,33 @@ def install_user_icons() -> None:
             pass
 
 
-def _load_tray_pixbuf():
-    for pixels in (64, 48, 32, max(APP_ICON_SIZES)):
+def _panel_prefers_dark() -> bool:
+    try:
+        settings = Gtk.Settings.get_default()
+        if settings is not None:
+            if settings.get_property("gtk-application-prefer-dark-theme"):
+                return True
+            theme_name = str(settings.get_property("gtk-theme-name") or "").lower()
+            if "dark" in theme_name:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _load_tray_pixbuf(
+    state: str = "idle",
+    dark_panel: Optional[bool] = None,
+) -> Optional[GdkPixbuf.Pixbuf]:
+    if dark_panel is None:
+        dark_panel = _panel_prefers_dark()
+    for pixels in (64, 48, 32, 24, 22, 16):
+        path = _tray_icon_png_file(state, pixels, dark_panel)
+        try:
+            return GdkPixbuf.Pixbuf.new_from_file_at_size(str(path), 24, 24)
+        except Exception:
+            continue
+    for pixels in (64, 48, 32, 24):
         path = _app_icon_file(pixels)
         try:
             return GdkPixbuf.Pixbuf.new_from_file_at_size(str(path), 24, 24)
@@ -3265,6 +3464,23 @@ def _load_tray_pixbuf():
         return Gtk.IconTheme.get_default().load_icon(APP_ICON_NAME, 24, 0)
     except Exception:
         return None
+
+
+def _add_unix_signal(signum: int, callback) -> int:
+    """Register a GLib Unix signal handler across GLib/PyGObject versions.
+
+    GLib 2.80 exposes the binding as GLibUnix.signal_add_full while newer
+    releases also provide GLibUnix.signal_add; GLib.unix_signal_add remains
+    available on all GLib 2.x releases.
+    """
+    add = getattr(GLibUnix, "signal_add", None)
+    if add is None:
+        add = getattr(GLibUnix, "signal_add_full", None)
+    if add is None:
+        add = getattr(GLib, "unix_signal_add", None)
+    if add is None:
+        raise AttributeError("No GLib Unix signal handler binding available")
+    return add(GLib.PRIORITY_DEFAULT, signum, callback)
 
 
 def _is_wayland_display() -> bool:
@@ -3432,17 +3648,19 @@ class TrayApp:
         self._state: Optional[UiState] = None
         self._updating = False
         self._quitting = False
+        self._chooser = None
         self._state_lock = threading.Lock()
         self._pending_state: Optional[UiState] = None
         self._state_update_id = 0
         self._pending_control_visibility: Optional[Tuple[bool, bool, bool, bool]] = None
         self._tooltip = ""
         self._pause_icon = "media-playback-pause"
+        self._tray_icon_state = "idle"
         self._wayland_backend = _is_wayland_display()
 
         self.indicator = AyatanaAppIndicator3.Indicator.new(
             APP_ID,
-            APP_ICON_NAME,
+            _tray_icon_name("idle"),
             AyatanaAppIndicator3.IndicatorCategory.APPLICATION_STATUS,
         )
         try:
@@ -3790,7 +4008,7 @@ class TrayApp:
         if XApp is not None and not self._wayland_backend:
             try:
                 self.xapp_icon = XApp.StatusIcon.new_with_name(APP_ID)
-                self.xapp_icon.set_icon_name(APP_ICON_NAME)
+                self.xapp_icon.set_icon_name(_tray_icon_name("idle"))
                 self.xapp_icon.set_tooltip_text(APP_NAME)
                 self.xapp_icon.set_primary_menu(self.control_menu)
                 self.xapp_icon.set_secondary_menu(self.menu)
@@ -3828,19 +4046,19 @@ class TrayApp:
             # left click can open the compact controls while right click opens
             # the full menu. Otherwise fall back to AppIndicator.
             self.status_icon = Gtk.StatusIcon()
-            pixbuf = _load_tray_pixbuf()
+            pixbuf = _load_tray_pixbuf(self._tray_icon_state)
             if pixbuf is not None:
                 self.status_icon.set_from_pixbuf(pixbuf)
             else:
-                self.status_icon.set_from_icon_name(APP_ICON_NAME)
+                self.status_icon.set_from_icon_name(_tray_icon_name(self._tray_icon_state))
             self.status_icon.set_tooltip_text(APP_NAME)
             self.status_icon.connect("activate", self._on_status_activate)
             self.status_icon.connect("popup-menu", self._on_status_popup_menu)
             self.status_icon.set_visible(True)
             GLib.timeout_add(250, self._poll_tray_backend)
 
-        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self._signal_quit)
-        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._signal_quit)
+        _add_unix_signal(signal.SIGINT, self._signal_quit)
+        _add_unix_signal(signal.SIGTERM, self._signal_quit)
 
     def _poll_tray_backend(self) -> bool:
         if self._quitting:
@@ -4033,6 +4251,37 @@ class TrayApp:
             self._apply_control_visibility(visibility)
         return False
 
+    def _apply_tray_state_icon(self, state: UiState) -> None:
+        icon_state = _tray_state_icon(state)
+        if icon_state == self._tray_icon_state:
+            return
+        self._tray_icon_state = icon_state
+        icon_name = _tray_icon_name(icon_state)
+        try:
+            self.indicator.set_icon_full(
+                icon_name, f"{APP_NAME} — {icon_state} tray icon"
+            )
+        except Exception as exc:
+            LOG.debug("Could not set AppIndicator state icon: %s", exc)
+            try:
+                self.indicator.set_icon(icon_name)
+            except Exception:
+                pass
+        if self.xapp_icon is not None:
+            try:
+                self.xapp_icon.set_icon_name(icon_name)
+            except Exception as exc:
+                LOG.debug("Could not set XApp state icon: %s", exc)
+        if self.status_icon is not None:
+            try:
+                pixbuf = _load_tray_pixbuf(icon_state)
+                if pixbuf is not None:
+                    self.status_icon.set_from_pixbuf(pixbuf)
+                else:
+                    self.status_icon.set_from_icon_name(icon_name)
+            except Exception as exc:
+                LOG.debug("Could not set status icon: %s", exc)
+
     def _apply_state(self, state: UiState) -> bool:
         previous = self._state
         if self._quitting or state == previous:
@@ -4128,6 +4377,7 @@ class TrayApp:
                     self.status_icon.set_tooltip_text(tooltip)
             if changed("status", "manual_paused"):
                 self.indicator.set_title(f"{APP_NAME} — {status}")
+            self._apply_tray_state_icon(state)
             self._state = state
         finally:
             self._updating = False
@@ -4445,6 +4695,27 @@ class TrayApp:
         dialog.show_all()
         dialog.present()
 
+    def _run_chooser(self, dialog) -> Optional[List[str]]:
+        """Run one file chooser at a time, reopening in the last used folder."""
+        if self._chooser is not None:
+            dialog.destroy()
+            self._chooser.present()
+            return None
+        last = self.engine.settings.get("last_cast_dir")
+        if isinstance(last, str) and os.path.isdir(last):
+            dialog.set_current_folder(last)
+        self._chooser = dialog
+        try:
+            if dialog.run() != Gtk.ResponseType.OK:
+                return None
+            current = dialog.get_current_folder()
+            if current:
+                self.engine.remember_cast_dir(current)
+            return dialog.get_filenames()
+        finally:
+            self._chooser = None
+            dialog.destroy()
+
     def _on_cast_file(self, *_args) -> None:
         dialog = Gtk.FileChooserDialog(
             title="Cast audio files",
@@ -4467,9 +4738,7 @@ class TrayApp:
         all_filter.set_name("All files")
         all_filter.add_pattern("*")
         dialog.add_filter(all_filter)
-        response = dialog.run()
-        filenames = dialog.get_filenames() if response == Gtk.ResponseType.OK else []
-        dialog.destroy()
+        filenames = self._run_chooser(dialog)
         if filenames:
             self.engine.request_manual_files(filenames)
 
@@ -4480,9 +4749,8 @@ class TrayApp:
         )
         dialog.add_buttons("_Cancel", Gtk.ResponseType.CANCEL, "_Cast", Gtk.ResponseType.OK)
         dialog.set_default_response(Gtk.ResponseType.OK)
-        response = dialog.run()
-        folder = dialog.get_filename() if response == Gtk.ResponseType.OK else None
-        dialog.destroy()
+        selected = self._run_chooser(dialog)
+        folder = selected[0] if selected else None
         if not folder:
             return
         def on_files(files):

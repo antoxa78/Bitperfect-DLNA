@@ -73,12 +73,12 @@ jobs:
 
       - name: Inspect package
         run: |
-          dpkg-deb --info dist/bitperfect-dlna_1.0.5_all.deb
-          dpkg-deb --contents dist/bitperfect-dlna_1.0.5_all.deb
+          dpkg-deb --info dist/bitperfect-dlna_1.0.8_all.deb
+          dpkg-deb --contents dist/bitperfect-dlna_1.0.8_all.deb
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bitperfect-dlna_1.0.5_all
-          path: dist/bitperfect-dlna_1.0.5_all.deb
+          name: bitperfect-dlna_1.0.8_all
+          path: dist/bitperfect-dlna_1.0.8_all.deb
           if-no-files-found: error
