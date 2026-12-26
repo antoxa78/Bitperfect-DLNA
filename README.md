@@ -14,7 +14,9 @@ Nvidia Shield / Android TV.
   `python3-gi`, `gir1.2-glib-2.0`, `gir1.2-gtk-3.0`,
   `gir1.2-gdkpixbuf-2.0`, `gir1.2-pango-1.0`, and
   `gir1.2-ayatanaappindicator3-0.1`.
-* `gir1.2-xapp-1.0` for separate left/right-click menus on Cinnamon/XApp hosts.
+* `gir1.2-xapp-1.0` (recommended) for separate left/right-click menus on
+  Cinnamon/XApp hosts; without it the app falls back to standard
+  AppIndicator/GTK tray menus.
 * `pactl` (`pulseaudio-utils`) for audio routing and compatibility streaming
   with a running PulseAudio (`pulseaudio`) or PipeWire-Pulse
   (`pipewire-pulse`) sound server.
@@ -250,9 +252,10 @@ make deb
 
 The package is written to `dist/bitperfect-dlna_1.1.0~beta3_all.deb` and declares
 all runtime dependencies listed under Requirements in its `Depends` field,
-including `gir1.2-xapp-1.0`, `pulseaudio-utils`, a PipeWire-Pulse or
-PulseAudio server (`pipewire-pulse | pulseaudio`), `librsvg2-common`,
-`ffmpeg`, and `libnotify-bin`. Install it with:
+including `pulseaudio-utils`, a PipeWire-Pulse or PulseAudio server
+(`pipewire-pulse | pulseaudio`), `librsvg2-common`, `ffmpeg`, and
+`libnotify-bin`. Optional `gir1.2-xapp-1.0` and desktop-integration helpers are
+in `Recommends` (installed by default with `apt`). Install it with:
 
 ```bash
 sudo apt install ./dist/bitperfect-dlna_1.1.0~beta3_all.deb

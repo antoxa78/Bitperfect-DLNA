@@ -388,6 +388,35 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(args[0], {app.COMPAT_SINK})
         self.assertEqual(args[1], "speaker")
 
+    def test_external_renderer_playback_restores_local_default(self):
+        device = renderer()
+        self.settings["mode"] = "auto"
+        self.settings["use_default_sink"] = True
+        self.settings["previous_default_sink"] = "speaker"
+        self.engine.renderer = device
+        self.engine._default_initialized = True
+        self.engine._default_wanted = True
+        self.engine.compat_suppressed = True
+        self.engine._legacy_checked = True
+        self.engine._publish = Mock()
+        self.engine._external_override_active = Mock(return_value=False)
+        sink_indices = {
+            app.COMPAT_SINK: 10, app.SILENT_SINK: 11, "speaker": 12,
+        }
+        self.engine.pulse.ensure_sinks.return_value = sink_indices
+        self.engine.pulse.get_default_sink.return_value = app.COMPAT_SINK
+        self.engine.pulse.sink_index.return_value = 12
+        self.engine.pulse.route_mpris_inputs.return_value = []
+        self.engine.pulse.compat_inputs.return_value = []
+        self.engine.monitor.poll.return_value = []
+        self.engine._tick()
+        self.engine.pulse.set_default_sink.assert_called_once_with("speaker")
+        self.engine.pulse.move_inputs_off_sinks.assert_called_once()
+        args = self.engine.pulse.move_inputs_off_sinks.call_args.args
+        self.assertEqual(args[0], {app.COMPAT_SINK})
+        self.assertEqual(args[1], "speaker")
+        self.assertFalse(self.engine._wants_compat_default())
+
     def test_offline_renderer_restores_local_default_and_moves_virtual_inputs(self):
         self.settings["mode"] = "auto"
         self.settings["use_default_sink"] = True
@@ -1276,7 +1305,7 @@ FILE "album.flac" WAVE
         with tempfile.TemporaryDirectory() as tmp:
             paths, servers = self._gapless_setup(tmp)
             Path(paths[1]).unlink()
-            self.engine.request_manual_next()
+            self.engine.cast_next()
             self.engine._poll_manual(renderer())
             self.assertTrue(self.engine.manual_active)
             self.assertEqual(self.engine.manual_source, paths[2])
@@ -2478,6 +2507,7 @@ class PackagingDependencyTests(unittest.TestCase):
                 current, value = line.split(":", 1)
                 fields[current] = value.strip()
         depends = fields["Depends"]
+        recommends = fields.get("Recommends", "")
         for package_name in (
             "python3",
             "python3-gi",
@@ -2486,7 +2516,6 @@ class PackagingDependencyTests(unittest.TestCase):
             "gir1.2-gdkpixbuf-2.0",
             "gir1.2-pango-1.0",
             "gir1.2-ayatanaappindicator3-0.1",
-            "gir1.2-xapp-1.0",
             "pulseaudio-utils",
             "librsvg2-common",
             "ffmpeg",
@@ -2498,6 +2527,37 @@ class PackagingDependencyTests(unittest.TestCase):
                     rf"(?:^|[, ]){re.escape(package_name)}(?:[ ,(]|$)",
                 )
         self.assertIn("pipewire-pulse | pulseaudio", depends)
+        # XApp support is optional at runtime and must not block installs on
+        # distros that do not ship the typelib package.
+        self.assertNotRegex(
+            depends,
+            r"(?:^|[, ])gir1\.2-xapp-1\.0(?:[ ,(]|$)",
+        )
+        self.assertRegex(
+            recommends,
+            r"(?:^|[, ])gir1\.2-xapp-1\.0(?:[ ,(]|$)",
+        )
+
+    def test_import_works_without_xapp_typelib(self):
+        root = Path(__file__).resolve().parent.parent
+        script = (
+            "import gi\n"
+            "original = gi.require_version\n"
+            "def require_version(name, version):\n"
+            "    if name == 'XApp':\n"
+            "        raise ValueError('Namespace XApp not available')\n"
+            "    return original(name, version)\n"
+            "gi.require_version = require_version\n"
+            "import bitperfect_dlna as app\n"
+            "assert app.XApp is None\n"
+            "print('import-ok')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=root,
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("import-ok", result.stdout)
 
     def test_debian_prerelease_version_sorts_before_release(self):
         root = Path(__file__).resolve().parent.parent

@@ -752,9 +752,10 @@ class PulseOutputs:
     def _norm_app(name: str) -> str:
         return re.sub(r"[^a-z0-9]", "", name.lower())
 
-    def _is_mpris_app(self, app: str, mpris_names: Set[str]) -> bool:
+    @staticmethod
+    def _is_mpris_app(app: str, mpris_names: Set[str]) -> bool:
         low = app.strip().lower()
-        return low in mpris_names or self._norm_app(low) in mpris_names
+        return low in mpris_names or PulseOutputs._norm_app(low) in mpris_names
 
     def local_sink(self, preferred: Optional[str] = None) -> Optional[str]:
         """Return a real (non-virtual) output sink for local playback."""
@@ -1328,7 +1329,6 @@ class Engine:
         self.manual_source: Optional[str] = None
         self.manual_paused = False
         self.manual_active = False
-        self.manual_path: Optional[Path] = None
         self.manual_url: Optional[str] = None
         self.manual_title = ""
         self.manual_server: Optional[direct.FileServer] = None
@@ -1620,29 +1620,6 @@ class Engine:
         with self._lock:
             self._pending_manual = paths
             self._cancel_manual_request = False
-        self._wake.set()
-
-    def request_manual_file(self, path: str) -> None:
-        self.request_manual_files([path])
-
-    def cancel_manual_file(self) -> None:
-        with self._lock:
-            self._cancel_manual_request = True
-        self._wake.set()
-
-    def toggle_manual_pause(self) -> None:
-        with self._lock:
-            self._manual_pause_toggle = True
-        self._wake.set()
-
-    def request_manual_next(self) -> None:
-        with self._lock:
-            self._manual_next_request = True
-        self._wake.set()
-
-    def request_manual_previous(self) -> None:
-        with self._lock:
-            self._manual_prev_request = True
         self._wake.set()
 
     def toggle_cast_pause(self) -> None:
@@ -2062,10 +2039,6 @@ class Engine:
                 if p["bus"] == self.mpris_player_bus and p.get("status") == "Paused" and p.get("normalized") is not None:
                     return p, "paused"
         return None, None
-
-    @staticmethod
-    def _player_label(info: dict) -> str:
-        return info.get("title") or info.get("identity") or info.get("suffix") or "player"
 
     # ── MPRIS casting ────────────────────────────────────────────────────
 
@@ -2768,7 +2741,6 @@ class Engine:
         if self.manual_active:
             LOG.info("Released manual cast %s", self.manual_title)
         self.manual_active = False
-        self.manual_path = None
         self.manual_url = None
         self.manual_server = None
         self.manual_title = ""
@@ -2845,9 +2817,6 @@ class Engine:
         self.manual_url = prepared["url"]
         self.manual_title = prepared["display"]
         self.manual_source = prepared["source"]
-        self.manual_path = (
-            Path(prepared["value"]) if prepared["kind"] == "file" else None
-        )
         self.manual_active = True
         self.manual_paused = False
         self.manual_seen_active = False
@@ -3177,6 +3146,7 @@ class Engine:
             and self.settings.get("mode", "auto") in ("auto", "system")
             and self.renderer is not None
             and not self.compat_stopped
+            and not self.compat_suppressed
         )
 
     def _apply_default_setting(self, mpris_names: Set[str]) -> None:
@@ -3639,21 +3609,31 @@ class Engine:
                 self._cast_restart_available = True
             ignore = mpris_names if mode != "system" else set()
             compat_inputs = self.pulse.compat_inputs(ignore, sink_indices, sink_inputs)
+            # Track system-audio inputs wherever they currently live: when a
+            # renderer-side stop suppresses casting, the default sink is
+            # restored and inputs are moved local, but the same playback must
+            # stay suppressed until the input set actually changes.
+            system_inputs = {
+                inp.get("id"): inp for inp in compat_inputs
+            }
+            for inp in sink_inputs or []:
+                app = str(inp.get("app") or "").strip().lower()
+                if (PulseOutputs._is_excluded(app)
+                        or PulseOutputs._is_mpris_app(app, ignore)):
+                    continue
+                system_inputs.setdefault(inp.get("id"), inp)
             compat_signature = tuple(sorted(
                 (inp.get("id"), inp.get("app", ""), inp.get("media", ""))
-                for inp in compat_inputs
+                for inp in system_inputs.values()
             ))
             self.compat_inputs_signature = compat_signature
             if self.compat_suppressed:
-                if not compat_inputs:
-                    self.compat_suppressed = False
-                    self.compat_suppressed_signature = None
-                elif self.compat_suppressed_signature is None:
+                if self.compat_suppressed_signature is None:
                     self.compat_suppressed_signature = compat_signature
                 elif compat_signature != self.compat_suppressed_signature:
                     self.compat_suppressed = False
                     self.compat_suppressed_signature = None
-            if self.compat_suppressed and compat_inputs:
+            if self.compat_suppressed and compat_signature:
                 # A renderer-side Stop or takeover released the stream;
                 # let the tray offer Start cast instead of leaving PC audio
                 # stranded on the compatibility sink with no controls.
