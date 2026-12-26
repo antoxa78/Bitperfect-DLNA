@@ -1,3 +1,25 @@
+bitperfect-dlna (1.1.0beta) beta; urgency=medium
+
+  * Preserve renderer volume and mute by default, with an opt-in
+    Force 100% renderer volume (bit-perfect) setting and
+    --force-unity-gain flag that never unmutes.
+  * Route MPRIS players without a castable file/HTTP URL to the
+    compatibility sink instead of muting them.
+  * Track selected renderers by UDN across DHCP address changes, and
+    verify cast ownership before releasing or stopping renderer playback.
+  * Scope live system-audio streams to the selected renderer address and
+    a random per-session URL.
+  * Silence direct-ALSA MPRIS players via MPRIS Volume=0 while casting
+    directly and restore the exact previous volume when the cast ends.
+  * Add unicast SSDP probes and an HTTP description fallback so DLNA
+    renderers are discovered when multicast is filtered.
+  * Declare all runtime dependencies in the Debian package, including a
+    PipeWire-Pulse/PulseAudio server and librsvg2-common.
+  * Restore active streams to the default/previous sink on engine cleanup
+    instead of moving them to the first available sink (often HDMI).
+
+ -- Anton <anton.b1978@gmail.com>  Sat, 26 Dec 2026 17:36:13 +0200
+
 bitperfect-dlna (1.0.8) stable; urgency=medium
 
   * Remember the last used folder in the cast file and cast folder
