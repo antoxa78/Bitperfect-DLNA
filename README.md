@@ -16,7 +16,9 @@ Nvidia Shield / Android TV.
   `gir1.2-ayatanaappindicator3-0.1`.
 * `gir1.2-xapp-1.0` for separate left/right-click menus on Cinnamon/XApp hosts.
 * `pactl` (`pulseaudio-utils`) for audio routing and compatibility streaming
-  (works with PulseAudio or PipeWire-Pulse).
+  with a running PulseAudio (`pulseaudio`) or PipeWire-Pulse
+  (`pipewire-pulse`) sound server.
+* `librsvg2-common` for loading the bundled SVG app and symbolic tray icons.
 * `ffmpeg` (including `ffprobe`) built with PulseAudio input and FLAC/Opus
   encoders for compatibility streaming, local-file metadata, and audio
   properties.
@@ -24,12 +26,14 @@ Nvidia Shield / Android TV.
 * A DLNA MediaRenderer on the same network — for example Bitperfect Player
   with Settings → **DLNA Renderer** enabled (HTTP port `49494`).
 
-On Debian, Ubuntu, and Linux Mint the required packages can be installed with:
+On Debian, Ubuntu, and Linux Mint the required packages can be installed with
+(use `pulseaudio` instead of `pipewire-pulse` on PulseAudio systems):
 
 ```bash
 sudo apt install python3 python3-gi gir1.2-glib-2.0 gir1.2-gtk-3.0 \
   gir1.2-gdkpixbuf-2.0 gir1.2-pango-1.0 gir1.2-ayatanaappindicator3-0.1 \
-  gir1.2-xapp-1.0 pulseaudio-utils ffmpeg libnotify-bin
+  gir1.2-xapp-1.0 pulseaudio-utils pipewire-pulse librsvg2-common ffmpeg \
+  libnotify-bin
 ```
 
 For bit-perfect output, the renderer must receive the original file/stream
@@ -67,6 +71,12 @@ with their original extension and MIME type. It also accepts `http(s)` stream
 URLs and `file:` URIs. The optional `--force-unity-gain` flag sets the
 renderer volume to 100 at cast start but never unmutes it. Enable it only
 with independent hardware volume control set to a safe level.
+
+If multicast SSDP is filtered by the network, discovery also sends unicast
+M-SEARCH probes to hosts on the local IPv4 subnet. As a last resort it probes
+the local subnet for Bitperfect Player's default HTTP description endpoint on
+port `49494` (`/device.xml`), so Android TV power saving or UDP filtering does
+not hide the renderer.
 
 Fooyin's Run Services plugin can also launch
 `python3 /path/to/Bitperfect-DLNA/dlna_cast_file.py "%filepath%"` for a single
@@ -219,12 +229,20 @@ make deb
 ```
 
 The package is written to `dist/bitperfect-dlna_1.0.8_all.deb` and declares
-the runtime dependencies listed under Requirements, including `gir1.2-xapp-1.0`,
-`pulseaudio-utils`, `ffmpeg`, and `libnotify-bin`. Install it with:
+all runtime dependencies listed under Requirements in its `Depends` field,
+including `gir1.2-xapp-1.0`, `pulseaudio-utils`, a PipeWire-Pulse or
+PulseAudio server (`pipewire-pulse | pulseaudio`), `librsvg2-common`,
+`ffmpeg`, and `libnotify-bin`. Install it with:
 
 ```bash
 sudo apt install ./dist/bitperfect-dlna_1.0.8_all.deb
 ```
+
+`apt` resolves and installs any missing dependencies automatically (graphical
+`.deb` installers use the same package-manager path). Use `apt` rather than a
+bare `sudo dpkg -i` for installation, since `dpkg` does not download missing
+dependencies; if `dpkg -i` was used already, finish with
+`sudo apt-get install -f`.
 
 GitHub Actions runs the regression tests, validates packaging files, builds
 the `.deb`, and uploads it as the `bitperfect-dlna_1.0.8_all` workflow artifact.

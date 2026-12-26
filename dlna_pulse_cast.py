@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import errno
 import html
 import json
 import logging
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -92,30 +94,89 @@ def _parse_ssdp_headers(message: str) -> dict:
     return headers
 
 
-def _ipv4_interfaces() -> List[str]:
-    """Return non-loopback IPv4 interface addresses (best effort, Linux)."""
+_MAX_UNICAST_PROBE_HOSTS = 512
+
+
+def _ipv4_networks() -> List[tuple]:
+    """Return (IPv4 address, prefix length) for active non-loopback links."""
     try:
         import fcntl
         import struct
     except Exception:
         return []
-    addresses: List[str] = []
+    networks: List[tuple] = []
     try:
         for _index, name in socket.if_nameindex():
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 ifreq = struct.pack("256s", name.encode("utf-8", "ignore")[:15])
+                flags_data = fcntl.ioctl(sock.fileno(), 0x8913, ifreq)  # SIOCGIFFLAGS
+                flags = struct.unpack_from("H", flags_data, 16)[0]
+                if not (flags & 0x1) or (flags & 0x8):  # IFF_UP, IFF_LOOPBACK
+                    continue
                 res = fcntl.ioctl(sock.fileno(), 0x8915, ifreq)  # SIOCGIFADDR
                 addr = socket.inet_ntoa(res[20:24])
-                if addr and not addr.startswith("127.") and addr not in addresses:
-                    addresses.append(addr)
+                if not addr or addr.startswith("127.") or addr == "0.0.0.0":
+                    continue
+                mask_res = fcntl.ioctl(sock.fileno(), 0x891B, ifreq)  # SIOCGIFNETMASK
+                mask = socket.inet_ntoa(mask_res[20:24])
+                prefix = bin(int.from_bytes(socket.inet_aton(mask), "big")).count("1")
+                if not any(existing == addr for existing, _prefix in networks):
+                    networks.append((addr, prefix))
             except OSError:
                 pass
             finally:
                 sock.close()
     except Exception:
         pass
-    return addresses
+    return networks
+
+
+def _ipv4_interfaces() -> List[str]:
+    """Return non-loopback IPv4 interface addresses (best effort, Linux)."""
+    return [addr for addr, _prefix in _ipv4_networks()]
+
+
+def _unicast_probe_hosts(networks: List[tuple]) -> List[str]:
+    """Hosts on each local IPv4 link to probe with unicast SSDP M-SEARCH.
+
+    Some Wi-Fi/AP setups filter multicast between clients even though direct
+    TCP/UDP to the renderer works. Probing the local subnet (at most a /24 per
+    interface) lets SSDP discovery still reach those devices.
+    """
+    hosts: List[str] = []
+    seen = set()
+    for address, prefix in networks:
+        try:
+            ip = int.from_bytes(socket.inet_aton(address), "big")
+            prefix = max(24, min(32, int(prefix)))
+        except (OSError, TypeError, ValueError):
+            continue
+        mask = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF
+        first = ip & mask
+        last = first | (~mask & 0xFFFFFFFF)
+        for candidate in range(first + 1, last):
+            if candidate == ip:
+                continue
+            host = socket.inet_ntoa(candidate.to_bytes(4, "big"))
+            if host in seen:
+                continue
+            seen.add(host)
+            hosts.append(host)
+            if len(hosts) >= _MAX_UNICAST_PROBE_HOSTS:
+                return hosts
+    return hosts
+
+
+def _ssdp_search_message(search_target: str) -> bytes:
+    return (
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: 239.255.255.250:1900\r\n"
+        "MAN: \"ssdp:discover\"\r\n"
+        "MX: 1\r\n"
+        f"ST: {search_target}\r\n"
+        "\r\n"
+    ).encode("ascii")
 
 
 def discover_locations(timeout: float = 2.5) -> List[str]:
@@ -123,25 +184,19 @@ def discover_locations(timeout: float = 2.5) -> List[str]:
 
     Sends repeated M-SEARCH bursts (both MediaRenderer:1 and ssdp:all) over
     every local IPv4 interface, because a single multicast packet can be lost
-    and devices on secondary/VPN interfaces would otherwise be missed.
+    and devices on secondary/VPN interfaces would otherwise be missed. Also
+    probes local subnet hosts with unicast M-SEARCH for networks where
+    multicast is filtered.
     """
     search_targets = (
         "urn:schemas-upnp-org:device:MediaRenderer:1",
         "ssdp:all",
     )
-    def build_search(st: str) -> bytes:
-        return (
-            "M-SEARCH * HTTP/1.1\r\n"
-            "HOST: 239.255.255.250:1900\r\n"
-            "MAN: \"ssdp:discover\"\r\n"
-            "MX: 1\r\n"
-            f"ST: {st}\r\n"
-            "\r\n"
-        ).encode("ascii")
-
-    interfaces = _ipv4_interfaces() or [None]
+    networks = _ipv4_networks()
+    interfaces = [addr for addr, _prefix in networks] or _ipv4_interfaces() or [None]
+    probe_hosts = _unicast_probe_hosts(networks)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-    sock.settimeout(0.2)
+    sock.setblocking(False)
     locations: List[str] = []
     seen = set()
     try:
@@ -151,6 +206,8 @@ def discover_locations(timeout: float = 2.5) -> List[str]:
             pass
         deadline = time.monotonic() + timeout
         next_send = 0.0
+        next_unicast = 0.0
+        unicast_rounds = 0
         while True:
             now = time.monotonic()
             if now >= deadline:
@@ -168,24 +225,103 @@ def discover_locations(timeout: float = 2.5) -> List[str]:
                             continue
                     for st in search_targets:
                         try:
-                            sock.sendto(build_search(st), ("239.255.255.250", 1900))
+                            sock.sendto(_ssdp_search_message(st), ("239.255.255.250", 1900))
                         except OSError:
                             pass
                 next_send = now + 0.6
+            if probe_hosts and unicast_rounds < 2 and now >= next_unicast:
+                for host in probe_hosts:
+                    for st in search_targets:
+                        try:
+                            sock.sendto(_ssdp_search_message(st), (host, 1900))
+                        except OSError:
+                            pass
+                unicast_rounds += 1
+                next_unicast = now + 0.7
+            wait = min(0.2, max(0.0, deadline - time.monotonic()))
+            wake = min(next_send, deadline)
+            if probe_hosts and unicast_rounds < 2:
+                wake = min(wake, next_unicast)
+            wait = min(wait, max(0.0, wake - time.monotonic()))
             try:
-                data, _addr = sock.recvfrom(8192)
-            except socket.timeout:
+                readable, _, _ = select.select([sock], [], [], wait)
+            except (OSError, ValueError):
+                break
+            if not readable:
                 continue
-            except OSError:
-                continue
-            headers = _parse_ssdp_headers(data.decode("latin1", errors="replace"))
-            location = (headers.get("LOCATION") or "").strip()
-            if location and location not in seen:
-                seen.add(location)
-                locations.append(location)
+            while True:
+                try:
+                    data, _addr = sock.recvfrom(8192)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    break
+                headers = _parse_ssdp_headers(data.decode("latin1", errors="replace"))
+                location = (headers.get("LOCATION") or "").strip()
+                if location and location not in seen:
+                    seen.add(location)
+                    locations.append(location)
     finally:
         sock.close()
     return locations
+
+
+def _probe_http_renderer_locations(
+    port: int = 49494, timeout: float = 0.4
+) -> List[str]:
+    """Probe local subnet hosts for Bitperfect Player's default HTTP endpoint.
+
+    UDP/SSDP can be blocked or dropped while the renderer's HTTP description
+    endpoint still answers (for example Android TV Wi-Fi power saving). This
+    bounded non-blocking TCP probe is a last-resort fallback.
+    """
+    hosts = _unicast_probe_hosts(_ipv4_networks())
+    if not hosts:
+        return []
+    pending = {}
+    open_hosts: List[str] = []
+    for host in hosts:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        except OSError:
+            break
+        sock.setblocking(False)
+        try:
+            rc = sock.connect_ex((host, port))
+        except OSError:
+            sock.close()
+            continue
+        if rc == 0:
+            open_hosts.append(host)
+            sock.close()
+        elif rc in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
+            pending[sock] = host
+        else:
+            sock.close()
+    deadline = time.monotonic() + max(0.05, timeout)
+    try:
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                _r, writable, _x = select.select(
+                    [], list(pending), [], min(remaining, 0.05)
+                )
+            except (OSError, ValueError):
+                break
+            for sock in writable:
+                host = pending.pop(sock)
+                try:
+                    if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+                        open_hosts.append(host)
+                except OSError:
+                    pass
+                sock.close()
+    finally:
+        for sock in pending:
+            sock.close()
+    return [f"http://{host}:{port}/device.xml" for host in open_hosts]
 
 
 def fetch_renderer(location: str, timeout: float = 3.0) -> Renderer:
@@ -261,28 +397,45 @@ def discover_renderers(
     fetch_timeout: float = 2.0,
 ) -> List[Renderer]:
     """Discover all MediaRenderers on the network."""
-    locations = discover_locations(timeout=timeout)
-    candidates: List[Renderer] = []
     errors: List[str] = []
-    if locations:
+
+    def fetch_locations(locations: List[str]) -> List[Renderer]:
+        fetched: List[Renderer] = []
+        if not locations:
+            return fetched
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=min(12, len(locations))
         ) as pool:
             futures = [pool.submit(fetch_renderer, loc, fetch_timeout) for loc in locations]
             for future in concurrent.futures.as_completed(futures):
                 try:
-                    candidates.append(future.result())
+                    fetched.append(future.result())
                 except Exception as exc:
                     errors.append(str(exc))
-    # A device may answer on several interfaces/addresses; keep one per UDN.
-    unique: List[Renderer] = []
-    seen_keys = set()
-    for renderer in candidates:
-        key = renderer.udn or renderer.location
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        unique.append(renderer)
+        return fetched
+
+    def dedupe(renderers: List[Renderer]) -> List[Renderer]:
+        unique: List[Renderer] = []
+        seen_keys = set()
+        for renderer in renderers:
+            key = renderer.udn or renderer.location
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            unique.append(renderer)
+        return unique
+
+    locations = discover_locations(timeout=timeout)
+    unique = dedupe(fetch_locations(locations))
+    if not unique:
+        probe_timeout = min(0.4, max(0.1, float(fetch_timeout) * 0.2))
+        known_locations = set(locations)
+        fallback_locations = [
+            loc for loc in _probe_http_renderer_locations(timeout=probe_timeout)
+            if loc not in known_locations
+        ]
+        if fallback_locations:
+            unique = dedupe(fetch_locations(fallback_locations))
     if name_filter:
         unique = [
             r for r in unique if name_filter.lower() in r.friendly_name.lower()

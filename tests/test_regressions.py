@@ -2,6 +2,7 @@ import copy
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -1714,6 +1715,133 @@ class TrayIconTests(unittest.TestCase):
         self.assertFalse(settings["notifications"])
 
 
+class PackagingDependencyTests(unittest.TestCase):
+    def test_deb_declares_all_runtime_dependencies_for_auto_install(self):
+        root = Path(__file__).resolve().parent.parent
+        control = (root / "debian" / "control").read_text(encoding="utf-8")
+        package = next(
+            stanza for stanza in control.split("\n\n") if stanza.startswith("Package:")
+        )
+        fields = {}
+        current = None
+        for line in package.splitlines():
+            if line[:1].isspace() and current:
+                fields[current] += " " + line.strip()
+            elif ":" in line:
+                current, value = line.split(":", 1)
+                fields[current] = value.strip()
+        depends = fields["Depends"]
+        for package_name in (
+            "python3",
+            "python3-gi",
+            "gir1.2-glib-2.0",
+            "gir1.2-gtk-3.0",
+            "gir1.2-gdkpixbuf-2.0",
+            "gir1.2-pango-1.0",
+            "gir1.2-ayatanaappindicator3-0.1",
+            "gir1.2-xapp-1.0",
+            "pulseaudio-utils",
+            "librsvg2-common",
+            "ffmpeg",
+            "libnotify-bin",
+        ):
+            with self.subTest(package=package_name):
+                self.assertRegex(
+                    depends,
+                    rf"(?:^|[, ]){re.escape(package_name)}(?:[ ,(]|$)",
+                )
+        self.assertIn("pipewire-pulse | pulseaudio", depends)
+
+
+class DiscoveryFallbackTests(unittest.TestCase):
+    def test_unicast_probe_hosts_cover_local_subnet_and_skip_self(self):
+        hosts = core._unicast_probe_hosts([("192.0.2.10", 24)])
+        self.assertEqual(len(hosts), 253)
+        self.assertEqual(hosts[0], "192.0.2.1")
+        self.assertEqual(hosts[-1], "192.0.2.254")
+        self.assertNotIn("192.0.2.10", hosts)
+        self.assertEqual(
+            core._unicast_probe_hosts([("192.0.2.10", 30)]),
+            ["192.0.2.9"],
+        )
+        # Wider-than-/24 links are probed only on the local /24.
+        wide = core._unicast_probe_hosts([("10.20.30.40", 16)])
+        self.assertEqual(len(wide), 253)
+        self.assertIn("10.20.30.1", wide)
+        self.assertNotIn("10.20.30.40", wide)
+
+    def test_discover_locations_sends_unicast_probes_and_reads_location(self):
+        class FakeSocket:
+            def __init__(self):
+                self.sent = []
+                self.responses = [
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"LOCATION: http://192.0.2.50:49494/device.xml\r\n"
+                    b"ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n",
+                ]
+                self.closed = False
+
+            def setblocking(self, flag):
+                pass
+
+            def setsockopt(self, *args):
+                pass
+
+            def sendto(self, data, addr):
+                self.sent.append((data, addr))
+                return len(data)
+
+            def recvfrom(self, size):
+                if self.responses:
+                    return self.responses.pop(0), ("192.0.2.50", 1900)
+                raise BlockingIOError()
+
+            def close(self):
+                self.closed = True
+
+        fake = FakeSocket()
+        with patch.object(core, "_ipv4_networks", return_value=[("192.0.2.10", 30)]), \
+                patch.object(core.socket, "socket", return_value=fake), \
+                patch.object(core.select, "select", side_effect=lambda r, w, x, t: (r, [], [])):
+            locations = core.discover_locations(timeout=0.05)
+        self.assertEqual(locations, ["http://192.0.2.50:49494/device.xml"])
+        destinations = {addr for _data, addr in fake.sent}
+        self.assertIn(("239.255.255.250", 1900), destinations)
+        self.assertIn(("192.0.2.9", 1900), destinations)
+        self.assertNotIn(("192.0.2.10", 1900), destinations)
+        self.assertNotIn(("192.0.2.11", 1900), destinations)
+        self.assertTrue(fake.closed)
+
+    def test_discover_renderers_falls_back_to_http_probe(self):
+        device = renderer("http://192.0.2.50:49494/device.xml", "uuid:bitperfect")
+        with patch.object(core, "discover_locations", return_value=[]), \
+                patch.object(
+                    core, "_probe_http_renderer_locations",
+                    return_value=[device.location],
+                ) as probe, \
+                patch.object(core, "fetch_renderer", return_value=device) as fetch:
+            self.assertEqual(
+                core.discover_renderers(timeout=0.01, fetch_timeout=1),
+                [device],
+            )
+        probe.assert_called_once_with(timeout=0.2)
+        fetch.assert_called_once_with(device.location, 1)
+
+    def test_ssdp_renderer_does_not_need_http_probe(self):
+        device = renderer()
+        with patch.object(core, "discover_locations", return_value=[device.location]), \
+                patch.object(core, "fetch_renderer", return_value=device), \
+                patch.object(core, "_probe_http_renderer_locations") as probe:
+            self.assertEqual(core.discover_renderers(timeout=0.01), [device])
+        probe.assert_not_called()
+
+    def test_no_renderer_still_reports_discovery_failure(self):
+        with patch.object(core, "discover_locations", return_value=[]), \
+                patch.object(core, "_probe_http_renderer_locations", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "No DLNA renderer found"):
+                core.discover_renderers(timeout=0.01, fetch_timeout=1)
+
+
 class DescriptionTests(unittest.TestCase):
     def test_control_urls_respect_device_urlbase(self):
         for base, expected in (
@@ -1774,6 +1902,81 @@ class PulseOutputsTests(unittest.TestCase):
         self.assertEqual(commands.count(("list", "sink-inputs")), 1)
         self.assertIn(("move-sink-input", "11", "bitperfect_dlna_silent"), commands)
         self.assertEqual(len(commands), 3)
+
+    def test_cleanup_moves_streams_to_restored_default_sink(self):
+        speaker = (
+            "alsa_output.pci-0000_00_1f.3-platform-skl_hda_dsp_generic."
+            "HiFi__Speaker__sink"
+        )
+        outputs = app.PulseOutputs()
+        outputs.module_ids = {app.COMPAT_SINK: "101", app.SILENT_SINK: "102"}
+        sink_inputs = (
+            "Sink Input #551\n"
+            "\tSink: 8\n"
+            "\tapplication.name = \"rust-radio\"\n"
+        )
+        calls = []
+
+        def fake_pactl(*args):
+            calls.append(args)
+            if args == ("list", "short", "sinks"):
+                return subprocess.CompletedProcess(
+                    ["pactl"], 0,
+                    "115\thdmi3\n118\t" + speaker + "\n"
+                    "7\tbitperfect_dlna\n8\tbitperfect_dlna_silent\n",
+                    "",
+                )
+            if args == ("get-default-sink",):
+                return subprocess.CompletedProcess(["pactl"], 0, speaker + "\n", "")
+            if args == ("list", "sink-inputs"):
+                return subprocess.CompletedProcess(["pactl"], 0, sink_inputs, "")
+            return subprocess.CompletedProcess(["pactl"], 0, "", "")
+
+        with patch.object(outputs, "pactl", side_effect=fake_pactl):
+            outputs.cleanup(speaker)
+        self.assertIn(("move-sink-input", "551", speaker), calls)
+        self.assertNotIn(("move-sink-input", "551", "hdmi3"), calls)
+        self.assertNotIn(("set-default-sink", speaker), calls)
+        self.assertIn(("unload-module", "101"), calls)
+        self.assertIn(("unload-module", "102"), calls)
+
+    def test_cleanup_restores_owned_default_and_keeps_user_choice(self):
+        speaker = "speaker"
+        headphones = "headphones"
+        for current, restore, expected_set, expected_move in (
+            (app.COMPAT_SINK, speaker, ("set-default-sink", speaker), speaker),
+            (headphones, speaker, None, headphones),
+        ):
+            with self.subTest(current=current):
+                outputs = app.PulseOutputs()
+                output_calls = []
+
+                def fake_pactl(*args, _outputs=outputs, _calls=output_calls):
+                    _calls.append(args)
+                    if args == ("list", "short", "sinks"):
+                        return subprocess.CompletedProcess(
+                            ["pactl"], 0,
+                            f"1\t{headphones}\n2\t{speaker}\n"
+                            "7\tbitperfect_dlna\n8\tbitperfect_dlna_silent\n",
+                            "",
+                        )
+                    if args == ("get-default-sink",):
+                        return subprocess.CompletedProcess(["pactl"], 0, current + "\n", "")
+                    if args == ("list", "sink-inputs"):
+                        return subprocess.CompletedProcess(
+                            ["pactl"], 0,
+                            "Sink Input #9\n\tSink: 8\n\tapplication.name = \"rust-radio\"\n",
+                            "",
+                        )
+                    return subprocess.CompletedProcess(["pactl"], 0, "", "")
+
+                with patch.object(outputs, "pactl", side_effect=fake_pactl):
+                    outputs.cleanup(restore)
+                self.assertIn(("move-sink-input", "9", expected_move), output_calls)
+                if expected_set:
+                    self.assertIn(expected_set, output_calls)
+                else:
+                    self.assertNotIn(("set-default-sink", speaker), output_calls)
 
     def test_mpris_set_volume_sets_property(self):
         monitor = app.MprisMonitor.__new__(app.MprisMonitor)

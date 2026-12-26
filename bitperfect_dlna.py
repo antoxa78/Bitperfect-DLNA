@@ -854,19 +854,28 @@ class PulseOutputs:
     def cleanup(self, restore_default: Optional[str]) -> None:
         with self.lock:
             try:
+                ours = {COMPAT_SINK, SILENT_SINK}
+                indices = self.sink_index_map()
                 current = self.get_default_sink()
-                if current in (COMPAT_SINK, SILENT_SINK):
+                if current and current not in ours and current in indices:
+                    # Respect the user's current non-virtual default sink if
+                    # they changed it while the engine was running.
+                    target = current
+                elif (restore_default and restore_default not in ours
+                      and restore_default in indices):
                     target = restore_default
-                    if target in (COMPAT_SINK, SILENT_SINK, None) or self.sink_index(target or "") is None:
-                        target = self.fallback_sink()
-                    if target:
-                        self.set_default_sink(target)
-                # Move any remaining streams off our virtual sinks before unloading.
-                target = self.fallback_sink()
+                else:
+                    target = next(
+                        (name for _idx, name in self.short_sinks() if name not in ours),
+                        None,
+                    )
+                if current in ours and target:
+                    self.set_default_sink(target)
+                # Move any remaining streams off our virtual sinks before
+                # unloading, onto the restored default (not the first sink in
+                # pactl's list, which is often an unused HDMI output).
                 if target:
-                    our_indices = {
-                        self.sink_index(name) for name in (COMPAT_SINK, SILENT_SINK)
-                    }
+                    our_indices = {indices.get(name) for name in ours}
                     our_indices.discard(None)
                     for inp in self._sink_inputs_locked():
                         if inp["sink_index"] in our_indices:

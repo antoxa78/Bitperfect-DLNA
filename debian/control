@@ -10,7 +10,8 @@ Package: bitperfect-dlna
 Architecture: all
 Depends: python3 (>= 3.9), python3-gi, gir1.2-glib-2.0, gir1.2-gtk-3.0,
  gir1.2-gdkpixbuf-2.0, gir1.2-pango-1.0, gir1.2-ayatanaappindicator3-0.1,
- gir1.2-xapp-1.0, pulseaudio-utils, ffmpeg, libnotify-bin
+ gir1.2-xapp-1.0, pulseaudio-utils, pipewire-pulse | pulseaudio,
+ librsvg2-common, ffmpeg, libnotify-bin
 Recommends: gtk-update-icon-cache, desktop-file-utils, xdg-utils
 Description: Cast audio from this PC to a UPnP/DLNA MediaRenderer
  Bitperfect DLNA provides a GTK3 tray application and command-line tools for
