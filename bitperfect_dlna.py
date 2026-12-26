@@ -1307,7 +1307,7 @@ class Engine:
         # Compatibility system-audio cast
         self.compat_server: Optional[core.StreamServer] = None
         self.compat_url: Optional[str] = None
-        self.compat_mime = "audio/flac"
+        self.compat_mime = "audio/ogg"
         self.compat_paused = False
         self._cast_control_active = False
         self._cast_control_paused = False
@@ -2616,7 +2616,7 @@ class Engine:
             LOG.info("Released compatibility system-audio stream")
         self.compat_server = None
         self.compat_url = None
-        self.compat_mime = "audio/flac"
+        self.compat_mime = "audio/ogg"
         self.compat_active = False
         self.compat_grace_until = 0.0
         self.compat_seen_active = False
@@ -2740,7 +2740,7 @@ class Engine:
             "InstanceID": "0",
             "CurrentURI": url,
             "CurrentURIMetaData": direct.didl_lite(
-                url, self.compat_mime or "audio/flac",
+                url, self.compat_mime or "audio/ogg",
                 "PC system audio", "Compatibility mode", "", 0
             ),
         })

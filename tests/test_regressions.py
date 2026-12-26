@@ -99,10 +99,10 @@ class RendererVolumePolicyTests(unittest.TestCase):
                     patch.object(core, "soap_call") as soap, \
                     patch.object(core, "log"):
                 stream.return_value.port = 12345
-                stream.return_value.stream_path = "/stream"
-                stream.return_value.mime = "audio/flac"
+                stream.return_value.stream_path = "/stream.ogg"
+                stream.return_value.mime = "audio/ogg"
                 event.return_value.wait.return_value = True
-                soap.return_value = "<CurrentURI>http://127.0.0.1:12345/stream</CurrentURI>"
+                soap.return_value = "<CurrentURI>http://127.0.0.1:12345/stream.ogg</CurrentURI>"
                 self.assertEqual(core.main(), 0)
                 self.assertEqual(
                     [c.args[2] for c in soap.call_args_list],
@@ -211,7 +211,8 @@ class StreamAccessTests(unittest.TestCase):
             server = core.StreamServer(0, "test.monitor", "flac", "192k", False, allowed_host="renderer.test")
             second = core.StreamServer(0, "test.monitor", "flac", "192k", False, allowed_host="renderer.test")
         self.assertNotEqual(server.stream_path, second.stream_path)
-        self.assertTrue(server.stream_path.endswith(".flac"))
+        self.assertTrue(server.stream_path.endswith(".ogg"))
+        self.assertEqual(server.mime, "audio/ogg")
         server._spawn_encoder = Mock(return_value=Mock())
         server._spawn_encoder.return_value.stdout.fileno.return_value = 9
         server._terminate = Mock()
@@ -228,7 +229,10 @@ class StreamAccessTests(unittest.TestCase):
             self.assertIn(b"404 Not Found", request(method, second.stream_path, "192.0.2.1"))
         server._spawn_encoder.assert_not_called()
         self.assertIsNone(server.client_conn)
-        self.assertIn(b"200 OK", request("HEAD", server.stream_path, "192.0.2.1"))
+        head = request("HEAD", server.stream_path, "192.0.2.1")
+        self.assertIn(b"200 OK", head)
+        self.assertIn(b"Content-Type: audio/ogg", head)
+        self.assertNotIn(b"audio/flac", head)
         server._spawn_encoder.assert_not_called()
         self.assertIn(b"200 OK", request("GET", server.stream_path, "192.0.2.1"))
         server._spawn_encoder.assert_called_once()
@@ -326,6 +330,90 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(inputs[0]["sink_index"], 10)
                 self.assertEqual(self.engine.status_text, "System audio (compatibility)")
         self.assertEqual(self.engine._start_compat.call_count, 3)
+
+    def test_bitperfect_mode_does_not_route_other_apps_to_compat_sink(self):
+        device = renderer()
+        self.settings["mode"] = "bitperfect"
+        self.settings["use_default_sink"] = True
+        self.settings["previous_default_sink"] = "speaker"
+        self.engine.renderer = device
+        self.engine._default_initialized = False
+        self.engine._legacy_checked = True
+        self.engine._publish = Mock()
+        self.engine._external_override_active = Mock(return_value=False)
+        sink_indices = {
+            app.COMPAT_SINK: 10, app.SILENT_SINK: 11, "speaker": 12,
+        }
+        self.engine.pulse.ensure_sinks.return_value = sink_indices
+        self.engine.pulse.get_default_sink.return_value = "speaker"
+        self.engine.pulse.sink_index.return_value = 12
+        self.engine.pulse.route_mpris_inputs.return_value = []
+        self.engine.pulse.compat_inputs.return_value = []
+        self.engine._state_and_uri = Mock(return_value=("STOPPED", ""))
+        self.engine._tick()
+        self.engine.pulse.set_default_sink.assert_not_called()
+        self.engine.pulse.move_other_inputs_to_compat.assert_not_called()
+        self.engine.pulse.move_inputs_off_sinks.assert_called_once()
+        args = self.engine.pulse.move_inputs_off_sinks.call_args.args
+        self.assertEqual(args[0], {app.COMPAT_SINK})
+        self.assertEqual(args[1], "speaker")
+        self.assertFalse(self.engine._wants_compat_default())
+
+    def test_switch_to_bitperfect_restores_default_and_moves_compat_inputs(self):
+        device = renderer()
+        self.settings["mode"] = "auto"
+        self.settings["use_default_sink"] = True
+        self.settings["previous_default_sink"] = "speaker"
+        self.engine.renderer = device
+        self.engine._default_initialized = True
+        self.engine._default_wanted = True
+        self.engine._legacy_checked = True
+        self.engine._publish = Mock()
+        self.engine._external_override_active = Mock(return_value=False)
+        sink_indices = {
+            app.COMPAT_SINK: 10, app.SILENT_SINK: 11, "speaker": 12,
+        }
+        self.engine.pulse.ensure_sinks.return_value = sink_indices
+        self.engine.pulse.get_default_sink.return_value = app.COMPAT_SINK
+        self.engine.pulse.sink_index.return_value = 12
+        self.engine.pulse.route_mpris_inputs.return_value = []
+        self.engine.pulse.compat_inputs.return_value = []
+        self.engine._state_and_uri = Mock(return_value=("STOPPED", ""))
+        self.engine.set_mode("bitperfect")
+        self.engine._tick()
+        self.engine.pulse.set_default_sink.assert_called_once_with("speaker")
+        self.engine.pulse.move_other_inputs_to_compat.assert_not_called()
+        self.engine.pulse.move_inputs_off_sinks.assert_called_once()
+        args = self.engine.pulse.move_inputs_off_sinks.call_args.args
+        self.assertEqual(args[0], {app.COMPAT_SINK})
+        self.assertEqual(args[1], "speaker")
+
+    def test_offline_renderer_restores_local_default_and_moves_virtual_inputs(self):
+        self.settings["mode"] = "auto"
+        self.settings["use_default_sink"] = True
+        self.settings["previous_default_sink"] = "speaker"
+        self.engine.renderer = None
+        self.engine._default_initialized = False
+        self.engine._publish = Mock()
+        self.engine._get_renderer = Mock(return_value=None)
+        self.engine.monitor.poll.return_value = []
+        sink_indices = {
+            app.COMPAT_SINK: 10, app.SILENT_SINK: 11, "speaker": 12,
+        }
+        self.engine.pulse.ensure_sinks.return_value = sink_indices
+        self.engine.pulse.get_default_sink.return_value = app.COMPAT_SINK
+        self.engine.pulse.sink_index.return_value = 12
+        self.engine.pulse.sink_inputs.return_value = []
+        self.engine.pulse.compat_inputs.return_value = []
+        self.engine._tick()
+        self.engine.pulse.set_default_sink.assert_called_once_with("speaker")
+        self.engine.pulse.move_inputs_off_sinks.assert_called_once()
+        call = self.engine.pulse.move_inputs_off_sinks.call_args
+        self.assertEqual(call.args[0], {app.COMPAT_SINK, app.SILENT_SINK})
+        self.assertEqual(call.args[1], "speaker")
+        self.assertEqual(call.kwargs["sink_indices"], sink_indices)
+        self.engine.pulse.route_mpris_inputs.assert_not_called()
+        self.assertEqual(self.engine.status_text, "Renderer not found — retrying…")
 
     def test_renderer_dhcp_reassignment_prefers_udn_and_updates_address(self):
         original = renderer("http://192.0.2.12/device.xml", "uuid:old")
@@ -1184,6 +1272,83 @@ FILE "album.flac" WAVE
             self.assertIsNone(self.engine.manual_next)
             self.assertFalse(self.engine.manual_active)
 
+    def test_manual_next_skips_missing_queued_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, servers = self._gapless_setup(tmp)
+            Path(paths[1]).unlink()
+            self.engine.request_manual_next()
+            self.engine._poll_manual(renderer())
+            self.assertTrue(self.engine.manual_active)
+            self.assertEqual(self.engine.manual_source, paths[2])
+            self.assertEqual(self.engine.manual_title, "three.flac")
+            self.assertEqual(self.engine.manual_queue, [])
+            self.assertEqual(self.engine.manual_history, [paths[0]])
+            servers["three.flac"].start.assert_called_once()
+            set_uri = self._calls("SetAVTransportURI")
+            self.assertEqual(
+                set_uri[-1].args[2]["CurrentURI"],
+                "http://127.0.0.1:20002/track/three.flac",
+            )
+
+    def test_manual_auto_advance_skips_missing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths, servers = self._gapless_setup(tmp)
+            Path(paths[1]).unlink()
+            self.engine.manual_seen_active = True
+            self.engine._state_and_uri = Mock(return_value=(
+                "STOPPED", self.engine.manual_url,
+            ))
+            self.engine._call = Mock(return_value=(
+                "<TrackDuration>00:01:00</TrackDuration>"
+                "<RelTime>00:01:00</RelTime>"
+            ))
+            self.engine._poll_manual(renderer())
+            self.assertTrue(self.engine.manual_active)
+            self.assertEqual(self.engine.manual_source, paths[2])
+            self.assertEqual(self.engine.manual_title, "three.flac")
+            self.assertEqual(self.engine.manual_queue, [])
+            self.assertEqual(self.engine.manual_history, [paths[0]])
+            self.assertTrue(any(
+                call.args[1] == "SetAVTransportURI"
+                and call.args[2]["CurrentURI"].endswith("/track/three.flac")
+                for call in self.engine._call.call_args_list
+            ))
+
+    def test_initial_manual_cast_skips_missing_first_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "good.flac"
+            good.write_bytes(b"audio")
+            missing = Path(tmp) / "missing.flac"
+            servers = {}
+
+            def make_server(path, mime, port):
+                server = Mock()
+                server.port = 20000 + len(servers)
+                server.track_path = f"/track/{path.name}"
+                servers[path.name] = server
+                return server
+
+            metadata = {
+                "title": "Good Track", "artist": "", "album": "",
+                "duration_ms": 1000, "codec": "FLAC", "sample_rate": 44100,
+                "bit_depth": 16, "bitrate_kbps": 1411,
+            }
+            self.engine._ensure_volume = Mock()
+            self.engine._call = Mock(return_value="")
+            self.engine.manual_queue = [str(good)]
+            with patch.object(direct, "FileServer", side_effect=make_server), \
+                    patch.object(direct, "probe_metadata", return_value=metadata), \
+                    patch.object(core, "local_ip_for", return_value="127.0.0.1"):
+                error = self.engine._start_manual_skipping(
+                    renderer(), str(missing)
+                )
+            self.assertIsNone(error)
+            self.assertTrue(self.engine.manual_active)
+            self.assertEqual(self.engine.manual_source, str(good))
+            self.assertEqual(self.engine.manual_title, "good.flac")
+            self.assertEqual(self.engine.manual_queue, [])
+            servers["good.flac"].start.assert_called_once()
+
     def test_compatibility_stream_properties_follow_settings(self):
         self.engine.compat_active = True
         self.settings["compat_codec"] = "flac"
@@ -1444,6 +1609,38 @@ FILE "album.flac" WAVE
         # Polling the same still-playing player must not start the cast again.
         self.engine._handle_mpris(device, info, "playing")
         self.engine._call.assert_not_called()
+
+    def test_mpris_unknown_transport_state_restores_playback(self):
+        device = renderer()
+        url = "https://radio.test/stream"
+        info = {
+            "kind": "url", "source": url, "key": f"url:{url}",
+            "suffix": "rustradio",
+            "bus": "org.mpris.MediaPlayer2.rustradio",
+            "identity": "Rust Radio", "status": "Playing",
+            "normalized": ("url", url), "trackid": "",
+            "metadata": {
+                "title": "Station", "artist": "", "album": "", "length_us": 0,
+            },
+        }
+        meta_key = ("Station", "", "", 0)
+        self.engine.mpris_key = info["key"]
+        self.engine.mpris_url = url
+        self.engine.mpris_mime = "audio/mpeg"
+        self.engine.mpris_meta_key = meta_key
+        self.engine.mpris_seekable = False
+        self.engine.mpris_grace_until = 0.0
+        self.engine._state_and_uri = Mock(return_value=("UNKNOWN", url))
+        self.engine._call = Mock(return_value="")
+        self.engine._ensure_volume = Mock()
+        self.assertFalse(
+            self.engine._mpris_ensure_playing(device, info, meta_key, 0)
+        )
+        self.engine._ensure_volume.assert_called_once_with(device)
+        self.assertEqual(
+            [call.args[1] for call in self.engine._call.call_args_list],
+            ["SetAVTransportURI", "Play"],
+        )
 
     def test_mpris_cast_control_buttons_pause_resume_next_prev_and_stop(self):
         device = renderer()
@@ -3251,6 +3448,29 @@ class UnixSignalTests(unittest.TestCase):
                 patch.object(app, "GLib", fake_glib):
             self.assertEqual(app._add_unix_signal(signal.SIGINT, callback), 13)
         fake_add.assert_called_once_with(priority, signal.SIGINT, callback)
+
+    def test_import_works_when_glibunix_namespace_is_unavailable(self):
+        root = Path(__file__).resolve().parent.parent
+        script = (
+            "import gi\n"
+            "original = gi.require_version\n"
+            "def require_version(name, version):\n"
+            "    if name == 'GLibUnix':\n"
+            "        raise ValueError('Namespace GLibUnix not available')\n"
+            "    return original(name, version)\n"
+            "gi.require_version = require_version\n"
+            "import bitperfect_dlna as app\n"
+            "assert app.GLibUnix is None\n"
+            "print('import-ok')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=root,
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(
+            result.returncode, 0, result.stdout + result.stderr
+        )
+        self.assertIn("import-ok", result.stdout)
 
 
 class TrayUiTests(unittest.TestCase):

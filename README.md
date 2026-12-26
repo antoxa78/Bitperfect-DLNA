@@ -214,7 +214,8 @@ python3 dlna_pulse_cast.py --also-local
 It creates a virtual sink (`dlna_cast`), switches the default output to it
 (or a combined sink with `--also-local` so the laptop speakers keep playing),
 moves already-playing app streams into it, discovers the renderer over SSDP
-and streams the sink's monitor source as lossless Ogg FLAC over HTTP. Use
+and streams the sink's monitor source as lossless Ogg FLAC over HTTP
+(`audio/ogg`). Use
 `--codec opus --bitrate 192k` for lower bandwidth, `--no-switch-default` to
 only create the sink and route apps manually, or `--location
 http://<renderer-ip>:49494/device.xml` if SSDP discovery is blocked. Ctrl+C

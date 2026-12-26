@@ -982,9 +982,10 @@ class StreamServer:
         self.codec = codec
         self.bitrate = bitrate
         self.verbose = verbose
-        self.mime = "audio/flac" if codec == "flac" else "audio/ogg"
-        extension = "flac" if codec == "flac" else "ogg"
-        self.stream_path = f"/stream/{secrets.token_urlsafe(18)}.{extension}"
+        # Both encoder modes use the Ogg container (FLAC for lossless,
+        # Opus for lossy), so advertise the matching Ogg MIME type/extension.
+        self.mime = "audio/ogg"
+        self.stream_path = f"/stream/{secrets.token_urlsafe(18)}.ogg"
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind(("0.0.0.0", port))
