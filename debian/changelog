@@ -1,3 +1,13 @@
+bitperfect-dlna (1.1.0~beta6) beta; urgency=medium
+
+  * Re-sync the DLNA renderer at contiguous CUE-sheet track boundaries:
+    detect renderer lag against the source position and seek to the new
+    CUE track instead of leaving the previous track playing.
+  * Push updated CUE track metadata to the renderer so the Shield display
+    follows local track changes.
+
+ -- Anton <anton.b1978@gmail.com>  Sun, 27 Dec 2026 13:21:00 +0200
+
 bitperfect-dlna (1.1.0~beta5) beta; urgency=medium
 
   * Preserve MPRIS local-file casts across track transitions: keep the

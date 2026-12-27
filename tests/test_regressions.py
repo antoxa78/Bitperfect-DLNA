@@ -944,6 +944,58 @@ FILE "album.flac" WAVE
                 self.engine._call.assert_not_called()
                 self.engine._try_seek.assert_not_called()
 
+    def test_mpris_contiguous_cue_transition_resyncs_lagging_renderer(self):
+        device = renderer()
+        with tempfile.TemporaryDirectory() as tmp:
+            _path, _cue, info10, info11, _info2, _full = self._cue_media(tmp)
+            server = Mock(port=12346, track_path="/track/album.flac")
+            self.engine._ensure_volume = Mock()
+            self.engine._call = Mock(return_value="")
+            self.engine._try_seek = Mock()
+            with patch.object(direct, "FileServer", return_value=server), \
+                    patch.object(direct, "probe_metadata", return_value=self._cue_file_meta()), \
+                    patch.object(core, "local_ip_for", return_value="127.0.0.1"):
+                self.engine._mpris_start(device, info10, 0)
+            self.engine._call = Mock(return_value="")
+            self.engine._try_seek.reset_mock()
+
+            # Same-file contiguous CUE transition keeps the renderer running.
+            self.engine._handle_mpris(device, info11, "playing")
+            self.engine._call.assert_not_called()
+            self.assertTrue(self.engine._mpris_cue_resync_pending)
+            self.assertTrue(self.engine._mpris_renderer_metadata_dirty)
+
+            # The next PLAYING poll sees the renderer still lagging behind
+            # the source at the new CUE track boundary.
+            self.engine._state_and_uri = Mock(return_value=(
+                "PLAYING", self.engine.mpris_url,
+            ))
+            live_info = dict(info11, position_us=1_000_000)
+
+            def fake_call(_renderer, action, _args, timeout=3.0):
+                if action == "GetPositionInfo":
+                    return (
+                        "<TrackDuration>00:47:23</TrackDuration>"
+                        "<RelTime>00:39:37</RelTime>"
+                    )
+                return ""
+
+            self.engine._call = Mock(side_effect=fake_call)
+            self.engine._handle_mpris(device, live_info, "playing")
+            actions = [call.args[1] for call in self.engine._call.call_args_list]
+            self.assertIn("SetNextAVTransportURI", actions)
+            self.assertIn("GetPositionInfo", actions)
+            metadata_call = next(
+                call for call in self.engine._call.call_args_list
+                if call.args[1] == "SetNextAVTransportURI"
+            )
+            self.assertIn("La Source", metadata_call.args[2]["NextURIMetaData"])
+            self.engine._try_seek.assert_called_once_with(
+                device, 2_377_933_000 + 1_000_000
+            )
+            self.assertFalse(self.engine._mpris_cue_resync_pending)
+            self.assertFalse(self.engine._mpris_renderer_metadata_dirty)
+
     def test_mpris_pending_cue_seek_is_retried_when_renderer_ignores_initial_seek(self):
         device = renderer()
         with tempfile.TemporaryDirectory() as tmp:
@@ -2666,7 +2718,7 @@ class PackagingDependencyTests(unittest.TestCase):
         self.assertIsNotNone(match)
         version = match.group(1)
         self.assertEqual(version, app.APP_VERSION)
-        self.assertEqual(version, "1.1.0~beta5")
+        self.assertEqual(version, "1.1.0~beta6")
         self.assertIn("~beta", version)
         self.assertNotIn("1.1.0beta", version)
 

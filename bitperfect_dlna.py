@@ -319,7 +319,7 @@ def guess_url_mime(url: str) -> str:
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.1.0~beta5"
+APP_VERSION = "1.1.0~beta6"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -1226,6 +1226,7 @@ class Engine:
     RENDERER_FAILURE_GRACE_SECONDS = 10.0
     MPRIS_TRANSITION_GRACE_SECONDS = 5.0
     MPRIS_TAIL_GRACE_MS = 5000
+    MPRIS_CUE_SYNC_TOLERANCE_MS = 500
 
     def __init__(self, on_state, on_notify=None):
         self.on_state = on_state
@@ -1306,6 +1307,9 @@ class Engine:
         self.mpris_stopped_bus: Optional[str] = None
         self._mpris_deferred_transition = False
         self._mpris_castable_bus_seen: Dict[str, float] = {}
+        self._mpris_cue_resync_pending = False
+        self._mpris_cue_resync_attempts = 0
+        self._mpris_renderer_metadata_dirty = False
         self._mpris_audio_properties: Dict[str, object] = {}
         self._stream_properties_cache: Dict[str, Dict[str, object]] = {}
 
@@ -2140,6 +2144,9 @@ class Engine:
         self.mpris_hist = None
         self.mpris_seen_active = False
         self.mpris_paused_by_renderer = False
+        self._mpris_cue_resync_pending = False
+        self._mpris_cue_resync_attempts = 0
+        self._mpris_renderer_metadata_dirty = False
         self._mpris_audio_properties = {}
 
     def _mpris_seek_target_us(self, position_us: int) -> int:
@@ -2232,6 +2239,9 @@ class Engine:
         self.mpris_paused_by_renderer = False
         self.mpris_player_bus = info["bus"]
         self.mpris_seen_active = False
+        self._mpris_cue_resync_pending = False
+        self._mpris_cue_resync_attempts = 0
+        self._mpris_renderer_metadata_dirty = False
         if kind == "file":
             self._mpris_audio_properties = direct.audio_properties(file_meta or {})
         else:
@@ -2284,6 +2294,9 @@ class Engine:
         self.mpris_seek_attempts = 0
         self.mpris_paused_by_source = False
         self.mpris_paused_by_renderer = False
+        self._mpris_cue_resync_pending = False
+        self._mpris_cue_resync_attempts = 0
+        self._mpris_renderer_metadata_dirty = False
 
     def _mpris_verify_pending_seek(self, renderer: core.Renderer, position_us: int) -> None:
         """Retry/verify the initial seek once the renderer is playing.
@@ -2341,7 +2354,9 @@ class Engine:
             self.mpris_suppressed_key = info.get("key") or self.mpris_key
             self._release_mpris(renderer, stop=False)
             return
-        if meta_key != self.mpris_meta_key and self.mpris_url is not None:
+        if ((meta_key != self.mpris_meta_key
+             or self._mpris_renderer_metadata_dirty)
+                and self.mpris_url is not None):
             try:
                 self._call(renderer, "SetNextAVTransportURI", {
                     "InstanceID": "0",
@@ -2354,6 +2369,7 @@ class Engine:
                     ),
                 })
                 self.mpris_meta_key = meta_key
+                self._mpris_renderer_metadata_dirty = False
             except Exception:
                 pass
         if self.mpris_url is not None and uri != self.mpris_url and state not in ("TRANSITIONING",):
@@ -2365,6 +2381,8 @@ class Engine:
                 self.mpris_paused_by_renderer = False
                 if state == "PLAYING":
                     self._mpris_verify_pending_seek(renderer, position_us)
+                    if self._mpris_cue_resync_pending:
+                        self._mpris_resync_cue_position(renderer, position_us)
             elif state == "PAUSED_PLAYBACK" and self.mpris_paused_by_source:
                 # The source itself was paused and is playing again; resume
                 # the renderer we paused for it. A renderer-initiated pause
@@ -2386,6 +2404,43 @@ class Engine:
         if state == "UNKNOWN":
             self._mpris_restore(renderer, metadata, position_us)
         return False
+
+    def _mpris_resync_cue_position(self, renderer: core.Renderer, position_us: int) -> None:
+        """Re-align the renderer with the source at a CUE track boundary.
+
+        The renderer can lag the source by its HTTP startup/buffer delay, so
+        at a contiguous CUE boundary it may still be playing the previous
+        track for a moment. Seek it to the current source position inside the
+        new CUE track when the drift exceeds the tolerance.
+        """
+        if not self.mpris_cue or not self.mpris_url:
+            self._mpris_cue_resync_pending = False
+            return
+        expected_us = self._mpris_seek_target_us(position_us)
+        try:
+            position_xml = self._call(
+                renderer, "GetPositionInfo", {"InstanceID": "0"}, timeout=1.0
+            )
+        except Exception as exc:
+            self._mpris_cue_resync_attempts += 1
+            if self._mpris_cue_resync_attempts >= 3:
+                self._mpris_cue_resync_pending = False
+            LOG.debug("CUE resync position query failed: %s", exc)
+            return
+        match = re.search(r"<RelTime>([^<]*)</RelTime>", position_xml)
+        current_ms = self._position_ms(match.group(1)) if match else None
+        if current_ms is None:
+            self._mpris_cue_resync_pending = False
+            return
+        drift_ms = current_ms - expected_us // 1000
+        if abs(drift_ms) > self.MPRIS_CUE_SYNC_TOLERANCE_MS:
+            LOG.info(
+                "CUE track boundary drift %+dms — resyncing renderer", drift_ms
+            )
+            self._try_seek(renderer, expected_us)
+            self.mpris_grace_until = time.monotonic() + 2.5
+        self._mpris_cue_resync_pending = False
+        self._mpris_cue_resync_attempts = 0
 
     def _mpris_ensure_paused(self, renderer: core.Renderer, info: dict, meta_key: tuple) -> bool:
         metadata = info["metadata"]
@@ -2491,6 +2546,9 @@ class Engine:
         self.mpris_pending_seek_us = 0
         self.mpris_seek_attempts = 0
         self.mpris_paused_by_source = False
+        self._mpris_cue_resync_pending = True
+        self._mpris_cue_resync_attempts = 0
+        self._mpris_renderer_metadata_dirty = True
         self._mpris_audio_properties = direct.audio_properties(file_meta)
         LOG.info(
             "Gapless CUE transition: %s -> %s (same file, continuing without seek)",
