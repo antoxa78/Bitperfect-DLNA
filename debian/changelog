@@ -1,3 +1,15 @@
+bitperfect-dlna (1.1.0~beta5) beta; urgency=medium
+
+  * Preserve MPRIS local-file casts across track transitions: keep the
+    active source routed to the silent cast sink and preserve the cast
+    during brief URL-less metadata gaps so audio does not leak to laptop
+    speakers.
+  * Defer starting the next local file until the renderer finishes the
+    current file's final seconds, preventing the end of a track from being
+    cut off.
+
+ -- Anton <anton.b1978@gmail.com>  Sun, 27 Dec 2026 12:54:00 +0200
+
 bitperfect-dlna (1.1.0~beta4) beta; urgency=medium
 
   * Restore the local default sink and move inputs off virtual sinks while

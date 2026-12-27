@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -1639,6 +1640,105 @@ FILE "album.flac" WAVE
         self.engine._handle_mpris(device, info, "playing")
         self.engine._call.assert_not_called()
 
+    def test_mpris_metadata_gap_keeps_active_cast_and_silent_routing(self):
+        device = renderer()
+        bus = "org.mpris.MediaPlayer2.fooyin"
+        self.settings["mode"] = "auto"
+        self.settings["use_default_sink"] = True
+        self.settings["previous_default_sink"] = "speaker"
+        self.engine.renderer = device
+        self.engine._default_initialized = True
+        self.engine._legacy_checked = True
+        self.engine._publish = Mock()
+        self.engine._get_renderer = Mock(return_value=device)
+        self.engine._external_override_active = Mock(return_value=False)
+        sink_indices = {
+            app.COMPAT_SINK: 10, app.SILENT_SINK: 11, "speaker": 12,
+        }
+        self.engine.pulse.ensure_sinks.return_value = sink_indices
+        self.engine.pulse.route_mpris_inputs.return_value = []
+        self.engine.pulse.compat_inputs.return_value = []
+        raw = {
+            "suffix": "fooyin", "identity": "Fooyin", "bus": bus,
+            "status": "Playing", "meta": {},
+        }
+        gap_info = {
+            "bus": bus, "suffix": "fooyin", "identity": "Fooyin",
+            "status": "Playing", "position_us": 0,
+            "volume": 1.0, "normalized": None,
+            "metadata": {
+                "title": "", "artist": "", "album": "", "length_us": 0,
+            },
+        }
+        self.engine.monitor.poll.return_value = [raw]
+        self.engine._parse_player = Mock(return_value=gap_info)
+        self.engine.mpris_key = "file:trackid|/music/one.flac"
+        self.engine.mpris_url = "http://127.0.0.1:20000/track/one.flac"
+        self.engine.mpris_mime = "audio/flac"
+        self.engine.mpris_kind = "file"
+        self.engine.mpris_source = "/music/one.flac"
+        self.engine.mpris_player_bus = bus
+        self.engine.mpris_seen_active = True
+        self.engine.mpris_meta_key = ("Old", "Artist", "Album", 1000000)
+        self.engine._mpris_castable_bus_seen = {bus: time.monotonic()}
+        self.engine._state_and_uri = Mock(return_value=(
+            "PLAYING", self.engine.mpris_url,
+        ))
+        self.engine._call = Mock(return_value="")
+        self.engine.monitor.set_volume = Mock(return_value=True)
+
+        self.engine._tick()
+
+        self.assertIsNotNone(self.engine.mpris_key)
+        self.assertEqual(self.engine.mpris_key, "file:trackid|/music/one.flac")
+        self.assertNotIn(
+            "Stop",
+            [call.args[1] for call in self.engine._call.call_args_list],
+        )
+        routed_names = self.engine.pulse.route_mpris_inputs.call_args.args[0]
+        self.assertIn("fooyin", routed_names)
+        ignored_names = self.engine.pulse.compat_inputs.call_args.args[0]
+        self.assertIn("fooyin", ignored_names)
+        self.engine.pulse.move_inputs_off_sinks.assert_not_called()
+
+    def test_mpris_next_file_waits_for_renderer_tail(self):
+        device = renderer()
+        old_key = "file:trackid|/music/one.flac"
+        old_url = "http://127.0.0.1:20000/track/one.flac"
+        self.engine.mpris_key = old_key
+        self.engine.mpris_url = old_url
+        self.engine.mpris_mime = "audio/flac"
+        self.engine.mpris_kind = "file"
+        self.engine.mpris_resource_duration_us = 100_000_000
+        self.engine.mpris_seekable = False
+        new_info = {
+            "bus": "org.mpris.MediaPlayer2.fooyin",
+            "suffix": "fooyin", "identity": "Fooyin", "status": "Playing",
+            "key": "file:trackid|/music/two.flac",
+            "kind": "file", "source": "/music/two.flac",
+            "normalized": ("file", "/music/two.flac"),
+            "position_us": 0, "volume": 1.0,
+            "metadata": {
+                "title": "Two", "artist": "Artist", "album": "Album",
+                "length_us": 60_000_000,
+            },
+        }
+        self.engine._state_and_uri = Mock(return_value=("PLAYING", old_url))
+        self.engine._call = Mock(return_value=(
+            "<TrackDuration>00:01:40</TrackDuration>"
+            "<RelTime>00:01:38</RelTime>"
+        ))
+        self.engine._mpris_start = Mock()
+        self.engine._handle_mpris(device, new_info, "playing")
+        self.engine._mpris_start.assert_not_called()
+        self.assertEqual(self.engine.mpris_key, old_key)
+        self.assertTrue(self.engine._mpris_deferred_transition)
+
+        # Once the renderer finishes the old file, the next cast starts.
+        self.engine._state_and_uri.return_value = ("STOPPED", old_url)
+        self.engine._handle_mpris(device, new_info, "playing")
+        self.engine._mpris_start.assert_called_once_with(device, new_info, 0)
+
     def test_mpris_unknown_transport_state_restores_playback(self):
         device = renderer()
         url = "https://radio.test/stream"
@@ -2566,7 +2666,7 @@ class PackagingDependencyTests(unittest.TestCase):
         self.assertIsNotNone(match)
         version = match.group(1)
         self.assertEqual(version, app.APP_VERSION)
-        self.assertEqual(version, "1.1.0~beta4")
+        self.assertEqual(version, "1.1.0~beta5")
         self.assertIn("~beta", version)
         self.assertNotIn("1.1.0beta", version)
 

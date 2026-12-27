@@ -319,7 +319,7 @@ def guess_url_mime(url: str) -> str:
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.1.0~beta4"
+APP_VERSION = "1.1.0~beta5"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -1224,6 +1224,8 @@ class Engine:
     # Nothing playing or casting: poll less to save wakeups and pactl spawns.
     IDLE_TICK_SECONDS = 1.0
     RENDERER_FAILURE_GRACE_SECONDS = 10.0
+    MPRIS_TRANSITION_GRACE_SECONDS = 5.0
+    MPRIS_TAIL_GRACE_MS = 5000
 
     def __init__(self, on_state, on_notify=None):
         self.on_state = on_state
@@ -1302,6 +1304,8 @@ class Engine:
         # Unlike a renderer-initiated stop, this remains active while the
         # source is paused or changes tracks until Start cast is pressed.
         self.mpris_stopped_bus: Optional[str] = None
+        self._mpris_deferred_transition = False
+        self._mpris_castable_bus_seen: Dict[str, float] = {}
         self._mpris_audio_properties: Dict[str, object] = {}
         self._stream_properties_cache: Dict[str, Dict[str, object]] = {}
 
@@ -2507,27 +2511,66 @@ class Engine:
         seek_pending = self._detect_mpris_seek(info)
         external = False
         if action_state == "playing":
-            if self.mpris_key != info["key"]:
+            if info.get("_metadata_gap") and self.mpris_key == info["key"]:
+                # Source metadata temporarily lost its URL between local
+                # tracks; leave the active renderer file and mute alone.
+                external = False
+            elif self.mpris_key != info["key"]:
                 if not self._mpris_continue_cue(info, meta_key):
-                    # A new MPRIS key is an explicit source change (another
-                    # file/track chosen on the PC), so it takes the renderer
-                    # back from local playback. The previous cast already
-                    # yielded when the renderer switched to local content.
-                    self._mpris_start(renderer, info, position_us)
+                    if self._mpris_wait_for_current_tail(renderer):
+                        # The source player advanced to the next local file
+                        # slightly before the renderer finished the current
+                        # one. Let the current file play out instead of
+                        # cutting its tail and restoring local routing.
+                        LOG.info(
+                            "Deferring MPRIS track change until the current file ends"
+                        )
+                        self._mpris_deferred_transition = True
+                    else:
+                        # A new MPRIS key is an explicit source change (another
+                        # file/track chosen on the PC), so it takes the renderer
+                        # back from local playback. The previous cast already
+                        # yielded when the renderer switched to local content.
+                        self._mpris_start(renderer, info, position_us)
             else:
                 external = bool(self._mpris_ensure_playing(
                     renderer, info, meta_key, position_us
                 ))
             self.mpris_player_bus = info["bus"]
         elif action_state == "paused":
-            if self.mpris_key == info["key"]:
-                external = bool(self._mpris_ensure_paused(renderer, info, meta_key))
+            if not (info.get("_metadata_gap") and self.mpris_key == info["key"]):
+                if self.mpris_key == info["key"]:
+                    external = bool(self._mpris_ensure_paused(renderer, info, meta_key))
         if seek_pending is not None and self.mpris_key == info["key"]:
             target_us = self._mpris_seek_target_us(seek_pending)
             self._try_seek(renderer, target_us)
             self.mpris_pending_seek_us = target_us
             self.mpris_seek_attempts = 0
         return external
+
+    def _mpris_wait_for_current_tail(self, renderer: core.Renderer) -> bool:
+        """True while the renderer is still playing the last seconds of our
+        current local-file cast and the source already moved to the next file."""
+        if (self.mpris_kind != "file" or not self.mpris_url
+                or self.mpris_cue is not None):
+            return False
+        try:
+            state, uri = self._state_and_uri(renderer)
+            if state not in ("PLAYING", "TRANSITIONING") or uri != self.mpris_url:
+                return False
+            info = self._call(renderer, "GetPositionInfo", {"InstanceID": "0"}, timeout=1.0)
+        except Exception:
+            return False
+        duration_match = re.search(r"<TrackDuration>([^<]*)</TrackDuration>", info)
+        relative_match = re.search(r"<RelTime>([^<]*)</RelTime>", info)
+        duration_ms = self._position_ms(duration_match.group(1)) if duration_match else None
+        if not duration_ms and self.mpris_resource_duration_us > 0:
+            duration_ms = self.mpris_resource_duration_us // 1000
+        relative_ms = self._position_ms(relative_match.group(1)) if relative_match else None
+        if not duration_ms or relative_ms is None:
+            return False
+        remaining_ms = duration_ms - relative_ms
+        return 0 <= remaining_ms <= self.MPRIS_TAIL_GRACE_MS
 
     # ── External manual cast override (dlna_cast_file.py / fooyin Run) ───
 
@@ -3288,6 +3331,7 @@ class Engine:
         self._cast_control_paused = False
         self._cast_control_has_prev = False
         self._cast_control_has_next = False
+        self._mpris_deferred_transition = False
         self._cast_restart_available = False
         sink_indices = self.pulse.ensure_sinks()
 
@@ -3372,10 +3416,32 @@ class Engine:
         ])
         all_mpris_names = self._mpris_names(raw_players)
         mode = self.settings.get("mode", "auto")
+        now_mono = time.monotonic()
+        for info in infos:
+            bus = info.get("bus")
+            if bus and info.get("normalized") is not None:
+                self._mpris_castable_bus_seen[str(bus)] = now_mono
+        for bus, seen in list(self._mpris_castable_bus_seen.items()):
+            if now_mono - seen > 30.0:
+                self._mpris_castable_bus_seen.pop(bus, None)
         mpris_names = (
             self._mpris_names([p for p in infos if p.get("normalized") is not None])
             if mode == "auto" else all_mpris_names
         )
+        if mode == "auto" and self.mpris_player_bus:
+            # During Fooyin/player track loading, metadata can briefly lack a
+            # playable URL. Keep that known local MPRIS player routed to the
+            # silent cast sink instead of reclassifying it as system audio.
+            protected = []
+            for info in infos:
+                bus = str(info.get("bus") or "")
+                if info.get("normalized") is not None or bus != self.mpris_player_bus:
+                    continue
+                seen = self._mpris_castable_bus_seen.get(bus)
+                if seen is not None and now_mono - seen <= self.MPRIS_TRANSITION_GRACE_SECONDS:
+                    protected.append(info)
+            if protected:
+                mpris_names = mpris_names | self._mpris_names(protected)
         with self._lock:
             cast_start_request = self._cast_start_request
             self._cast_start_request = False
@@ -3602,6 +3668,28 @@ class Engine:
                 )
             ]
             selected, mstate = self._select_mpris(candidates)
+            if (selected is None and self.mpris_key is not None
+                    and self.mpris_player_bus):
+                gap_info = None
+                for info in infos:
+                    bus = str(info.get("bus") or "")
+                    seen = self._mpris_castable_bus_seen.get(bus)
+                    if (bus == self.mpris_player_bus
+                            and info.get("normalized") is None
+                            and info.get("status") in ("Playing", "Paused")
+                            and seen is not None
+                            and now_mono - seen <= self.MPRIS_TRANSITION_GRACE_SECONDS):
+                        gap_info = info
+                        break
+                if gap_info is not None:
+                    # Source metadata is momentarily without a URL between
+                    # local tracks; keep the current cast alive so the active
+                    # renderer file can finish its tail without a Stop.
+                    selected = dict(gap_info)
+                    selected["key"] = self.mpris_key
+                    selected["normalized"] = ("file", str(self.mpris_source or ""))
+                    selected["_metadata_gap"] = True
+                    mstate = "playing" if selected.get("status") == "Playing" else "paused"
 
         compat_now = False
         if allow_compat:
@@ -3676,9 +3764,9 @@ class Engine:
                 cast_active = False
                 if selected is not None:
                     external = self._handle_mpris(renderer, selected, mstate or "") is True
-                    cast_active = (
-                        self.mpris_key is not None
-                        and selected.get("key") == self.mpris_key
+                    cast_active = self.mpris_key is not None and (
+                        selected.get("key") == self.mpris_key
+                        or self._mpris_deferred_transition
                     )
                     if cast_active and cast_stop_request:
                         self.mpris_suppressed_key = self.mpris_key
