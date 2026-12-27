@@ -2718,7 +2718,7 @@ class PackagingDependencyTests(unittest.TestCase):
         self.assertIsNotNone(match)
         version = match.group(1)
         self.assertEqual(version, app.APP_VERSION)
-        self.assertEqual(version, "1.1.0~beta6")
+        self.assertEqual(version, "1.1.0~beta7")
         self.assertIn("~beta", version)
         self.assertNotIn("1.1.0beta", version)
 
@@ -3363,6 +3363,43 @@ class PulseOutputsTests(unittest.TestCase):
 
 
 class MetadataTests(unittest.TestCase):
+    def test_mpris_parse_restores_fooyin_encoded_stream_url(self):
+        info = app.Engine._parse_player({
+            "bus": "org.mpris.MediaPlayer2.fooyin",
+            "suffix": "fooyin", "identity": "Fooyin",
+            "status": "Playing", "position_us": 0,
+            "meta": {
+                "xesam:url": "file:https://i4.streams.ovh:2200/ssl/rockmelo%3Fmp=/stream",
+                "xesam:title": "Crash And Burn",
+            },
+        })
+        expected = "https://i4.streams.ovh:2200/ssl/rockmelo?mp=/stream"
+        self.assertEqual(info["kind"], "url")
+        self.assertEqual(info["source"], expected)
+        self.assertEqual(info["key"], f"url:{expected}")
+
+        # Fooyin double-escapes pre-existing percent escapes as well.
+        self.assertEqual(
+            app.normalize_track_url(
+                "file:https://example.com/a%2520b.mp3%3Fx=1&y=%2523z"
+            ),
+            ("url", "https://example.com/a%20b.mp3?x=1&y=%23z"),
+        )
+        # A plain http URL is left untouched, including an encoded '?' in its path.
+        self.assertEqual(
+            app.normalize_track_url("https://example.com/stream%3Fpart"),
+            ("url", "https://example.com/stream%3Fpart"),
+        )
+
+    def test_direct_cli_normalizes_fooyin_stream_url(self):
+        expected = "https://i4.streams.ovh:2200/ssl/rockmelo?mp=/stream"
+        for raw in (
+            expected,
+            "file:https://i4.streams.ovh:2200/ssl/rockmelo%3Fmp=/stream",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(direct.normalize_input(raw), ("url", expected))
+
     def test_mpris_parse_extracts_track_number(self):
         info = app.Engine._parse_player({
             "bus": "org.mpris.MediaPlayer2.DeaDBeeF",

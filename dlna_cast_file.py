@@ -351,7 +351,9 @@ def normalize_input(raw: str) -> Optional[tuple]:
     """Accepts local paths, file URIs and http(s)/file:http(s) stream URLs."""
     raw = (raw or "").strip()
     if raw.startswith("file:http://") or raw.startswith("file:https://"):
-        return "url", raw[len("file:"):]
+        # Players such as fooyin expose radio streams as QUrl::fromLocalFile()
+        # strings, which percent-encode ``?``/``#`` and existing escapes.
+        return "url", urllib.parse.unquote(raw[len("file:"):])
     parsed = urllib.parse.urlsplit(raw)
     if parsed.scheme in ("http", "https"):
         return "url", raw

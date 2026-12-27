@@ -1,3 +1,14 @@
+bitperfect-dlna (1.1.0~beta7) beta; urgency=medium
+
+  * Restore fooyin MPRIS stream URLs whose query delimiter or existing
+    percent escapes were encoded by QUrl::fromLocalFile(), fixing streams
+    such as https://i4.streams.ovh:2200/ssl/rockmelo?mp=/stream on DLNA
+    renderers.
+  * Apply the same URL normalization to file:http(s) stream URLs passed to
+    the direct casting CLI.
+
+ -- Anton <anton.b1978@gmail.com>  Sun, 27 Dec 2026 18:27:00 +0200
+
 bitperfect-dlna (1.1.0~beta6) beta; urgency=medium
 
   * Re-sync the DLNA renderer at contiguous CUE-sheet track boundaries:

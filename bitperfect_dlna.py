@@ -68,13 +68,15 @@ def normalize_track_url(raw: str) -> Optional[Tuple[str, object]]:
 
     Some players report radio entries as ``file:https://…`` (and local files
     as ``file:///…``), so the http(s) form must be checked before the file
-    scheme.
+    scheme. Fooyin builds that URL with QUrl::fromLocalFile(), which
+    percent-encodes query delimiters and existing escapes; undo that layer
+    so stream URLs with ``?`` reach the renderer intact.
     """
     raw = (raw or "").strip()
     if not raw:
         return None
     if raw.startswith("file:http://") or raw.startswith("file:https://"):
-        return "url", raw[len("file:"):]
+        return "url", urllib.parse.unquote(raw[len("file:"):])
     parsed = urllib.parse.urlsplit(raw)
     if parsed.scheme in ("http", "https"):
         return "url", raw
@@ -319,7 +321,7 @@ def guess_url_mime(url: str) -> str:
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.1.0~beta6"
+APP_VERSION = "1.1.0~beta7"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
