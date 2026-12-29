@@ -1,4 +1,5 @@
 import copy
+import http.client
 import io
 import json
 import os
@@ -247,6 +248,52 @@ class StreamAccessTests(unittest.TestCase):
             sock.assert_not_called()
 
 
+class StreamRelayTests(unittest.TestCase):
+    def test_relay_forwards_stream_bytes_and_rejects_wrong_path(self):
+        upstream = "https://radio.test/live"
+        response = Mock()
+        response.headers = {"Content-Type": "audio/mpeg"}
+        response.read1.side_effect = [b"abc", b"def", b""]
+        server = direct.StreamRelayServer(upstream, "audio/mpeg", 0)
+        server.start()
+        try:
+            with patch.object(
+                direct.urllib.request, "urlopen", return_value=response
+            ) as open_url:
+                conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+                conn.request("GET", server.stream_path)
+                reply = conn.getresponse()
+                self.assertEqual(reply.status, 200)
+                self.assertEqual(reply.getheader("Content-Type"), "audio/mpeg")
+                self.assertEqual(reply.read(), b"abcdef")
+                conn.close()
+                request = open_url.call_args.args[0]
+                self.assertEqual(request.full_url, upstream)
+                self.assertEqual(
+                    request.get_header("Icy-metadata"), "0"
+                )
+                self.assertEqual(open_url.call_args.kwargs["timeout"], 15.0)
+
+                conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+                conn.request("GET", "/wrong")
+                reply = conn.getresponse()
+                self.assertEqual(reply.status, 404)
+                reply.read()
+                conn.close()
+
+                conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+                conn.request("HEAD", server.stream_path)
+                reply = conn.getresponse()
+                self.assertEqual(reply.status, 200)
+                self.assertEqual(reply.getheader("Content-Type"), "audio/mpeg")
+                reply.read()
+                conn.close()
+                self.assertEqual(open_url.call_count, 1)
+        finally:
+            server.shutdown()
+        response.close.assert_called()
+
+
 class EngineTests(unittest.TestCase):
     def setUp(self):
         self.settings = copy.deepcopy(app.DEFAULT_SETTINGS)
@@ -282,10 +329,12 @@ class EngineTests(unittest.TestCase):
                 "bus": "org.mpris.MediaPlayer2.test", "metadata": {"title": "Track"}}
         self.engine._call = Mock()
         stream = Mock(port=12345, stream_path="/stream", mime="audio/flac")
+        relay = Mock(port=12346, stream_path="/stream/relay.mp3")
         for enabled in (False, True):
             self.settings["force_unity_gain"] = enabled
             with patch.object(core, "soap_call") as soap, \
                     patch.object(direct, "probe_stream_metadata", return_value={}), \
+                    patch.object(direct, "StreamRelayServer", return_value=relay), \
                     patch.object(core, "StreamServer", return_value=stream), \
                     patch.object(core, "local_ip_for", return_value="127.0.0.1"):
                 for name, action in (
@@ -1101,7 +1150,10 @@ FILE "album.flac" WAVE
         }
         self.engine._ensure_volume = Mock()
         self.engine._call = Mock()
-        with patch.object(direct, "probe_stream_metadata", return_value=metadata) as probe:
+        relay = Mock(port=12346, stream_path="/stream/relay.mp3")
+        with patch.object(direct, "probe_stream_metadata", return_value=metadata) as probe, \
+                patch.object(direct, "StreamRelayServer", return_value=relay), \
+                patch.object(core, "local_ip_for", return_value="127.0.0.1"):
             self.engine._mpris_start(renderer(), info, 0)
             self.engine._publish()
             self.assertEqual(
@@ -1118,7 +1170,144 @@ FILE "album.flac" WAVE
                 self.states[-1].audio_properties,
                 "MP3 · 44.1 kHz · 320 kbps",
             )
+            self.engine._release_mpris(None, stop=False)
         probe.assert_called_once_with(url)
+
+    def test_mpris_https_stream_is_relayed_over_local_http(self):
+        device = renderer()
+        url = "https://stream3.megarockradio.net:80/"
+        info = {
+            "kind": "url", "source": url, "key": f"url:{url}",
+            "bus": "org.mpris.MediaPlayer2.fooyin",
+            "identity": "fooyin",
+            "metadata": {
+                "title": "Crazy for Nothing", "artist": "Dee Snider",
+                "album": "", "length_us": 0,
+            },
+        }
+        relay = Mock(port=23456, stream_path="/stream/token.mp3")
+        metadata = {
+            "codec": "MP3", "sample_rate": 44100, "bitrate_kbps": 320,
+        }
+        self.engine._ensure_volume = Mock()
+        self.engine._call = Mock()
+        self.engine._try_seek = Mock()
+        with patch.object(direct, "StreamRelayServer", return_value=relay) as relay_cls, \
+                patch.object(direct, "probe_stream_metadata", return_value=metadata) as probe, \
+                patch.object(core, "local_ip_for", return_value="192.168.1.50"):
+            self.engine._mpris_start(device, info, 0)
+            relay_cls.assert_called_once_with(url, "audio/mpeg", 0)
+            relay.start.assert_called_once()
+            local_url = "http://192.168.1.50:23456/stream/token.mp3"
+            args = self.engine._call.call_args_list[0].args[2]
+            self.assertEqual(args["CurrentURI"], local_url)
+            self.assertIn(local_url, args["CurrentURIMetaData"])
+            self.assertEqual(
+                [call.args[1] for call in self.engine._call.call_args_list],
+                ["SetAVTransportURI", "Play"],
+            )
+            self.assertEqual(self.engine.mpris_url, local_url)
+            self.assertEqual(self.engine.mpris_source, url)
+            self.assertEqual(self.engine.mpris_mime, "audio/mpeg")
+            self.assertIs(self.engine.mpris_server, relay)
+            self.assertFalse(self.engine.mpris_seekable)
+            self.engine._try_seek.assert_not_called()
+            probe.assert_called_once_with(url)
+            self.engine._publish()
+            self.assertEqual(
+                self.states[-1].audio_properties,
+                "MP3 · 44.1 kHz · 320 kbps",
+            )
+        self.engine._release_mpris(None, stop=False)
+        relay.shutdown.assert_called_once()
+
+    def test_mpris_http_stream_is_not_relayed(self):
+        device = renderer()
+        url = "http://radio.test/live.mp3"
+        info = {
+            "kind": "url", "source": url, "key": f"url:{url}",
+            "bus": "org.mpris.MediaPlayer2.rustradio",
+            "identity": "Rust Radio",
+            "metadata": {
+                "title": "Station", "artist": "", "album": "", "length_us": 0,
+            },
+        }
+        self.engine._ensure_volume = Mock()
+        self.engine._call = Mock()
+        with patch.object(direct, "StreamRelayServer") as relay_cls, \
+                patch.object(direct, "probe_stream_metadata", return_value={}):
+            self.engine._mpris_start(device, info, 0)
+            relay_cls.assert_not_called()
+            self.assertEqual(
+                self.engine._call.call_args_list[0].args[2]["CurrentURI"], url
+            )
+            self.assertIsNone(self.engine.mpris_server)
+            self.assertEqual(self.engine.mpris_source, url)
+            self.assertFalse(self.engine.mpris_seekable)
+            self.engine._release_mpris(None, stop=False)
+
+    def test_manual_https_stream_is_relayed_over_local_http(self):
+        device = renderer()
+        url = "https://stream3.megarockradio.net:80/"
+        relay = Mock(port=23457, stream_path="/stream/manual.mp3")
+        self.engine._ensure_volume = Mock()
+        self.engine._call = Mock()
+        with patch.object(direct, "StreamRelayServer", return_value=relay) as relay_cls, \
+                patch.object(direct, "probe_stream_metadata", return_value={}) as probe, \
+                patch.object(core, "local_ip_for", return_value="192.168.1.50"):
+            self.engine._start_manual(device, url)
+            relay_cls.assert_called_once_with(url, "audio/mpeg", 0)
+            relay.start.assert_called_once()
+            local_url = "http://192.168.1.50:23457/stream/manual.mp3"
+            args = self.engine._call.call_args_list[0].args[2]
+            self.assertEqual(args["CurrentURI"], local_url)
+            self.assertIn(local_url, args["CurrentURIMetaData"])
+            self.assertEqual(
+                [call.args[1] for call in self.engine._call.call_args_list],
+                ["SetAVTransportURI", "Play"],
+            )
+            self.assertEqual(self.engine.manual_url, local_url)
+            self.assertEqual(self.engine.manual_source, url)
+            self.assertIs(self.engine.manual_server, relay)
+            self.assertEqual(self.engine.manual_title, url)
+            probe.assert_called_once_with(url)
+        self.engine._release_manual(None, stop=False)
+        relay.shutdown.assert_called_once()
+
+    def test_manual_http_stream_is_not_relayed(self):
+        device = renderer()
+        url = "http://radio.test/live.mp3"
+        self.engine._ensure_volume = Mock()
+        self.engine._call = Mock()
+        with patch.object(direct, "StreamRelayServer") as relay_cls, \
+                patch.object(direct, "probe_stream_metadata", return_value={}):
+            self.engine._start_manual(device, url)
+            relay_cls.assert_not_called()
+            self.assertEqual(
+                self.engine._call.call_args_list[0].args[2]["CurrentURI"], url
+            )
+            self.assertIsNone(self.engine.manual_server)
+            self.assertEqual(self.engine.manual_source, url)
+        self.engine._release_manual(None, stop=False)
+
+    def test_mpris_https_relay_cleanup_when_renderer_rejects_start(self):
+        device = renderer()
+        url = "https://radio.test/stream"
+        info = {
+            "kind": "url", "source": url, "key": f"url:{url}",
+            "bus": "org.mpris.MediaPlayer2.fooyin",
+            "identity": "fooyin",
+            "metadata": {"title": "Station"},
+        }
+        relay = Mock(port=23458, stream_path="/stream/fail.mp3")
+        self.engine._ensure_volume = Mock()
+        self.engine._call = Mock(side_effect=RuntimeError("renderer offline"))
+        with patch.object(direct, "StreamRelayServer", return_value=relay), \
+                patch.object(core, "local_ip_for", return_value="192.168.1.50"):
+            with self.assertRaises(RuntimeError):
+                self.engine._mpris_start(device, info, 0)
+        relay.shutdown.assert_called_once()
+        self.assertIsNone(self.engine.mpris_key)
 
     def test_empty_stream_probe_result_is_not_cached(self):
         url = "https://radio.test/stream"
@@ -2718,7 +2907,7 @@ class PackagingDependencyTests(unittest.TestCase):
         self.assertIsNotNone(match)
         version = match.group(1)
         self.assertEqual(version, app.APP_VERSION)
-        self.assertEqual(version, "1.1.0~beta7")
+        self.assertEqual(version, "1.1.0~beta8")
         self.assertIn("~beta", version)
         self.assertNotIn("1.1.0beta", version)
 

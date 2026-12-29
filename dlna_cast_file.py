@@ -22,13 +22,16 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -329,6 +332,189 @@ class FileServer:
             except Exception:
                 pass
             self.httpd = None
+
+
+class StreamRelayServer:
+    """Relay an HTTP(S) stream through this computer over plain HTTP.
+
+    Some renderers reject HTTPS stations whose certificate chains to a root
+    CA missing from their (older) trust store. Fetching the station here and
+    forwarding its original bytes over LAN HTTP avoids renderer-side TLS
+    validation while keeping the stream bit-identical (no transcoding).
+    """
+
+    READ_CHUNK = 16384
+    UPSTREAM_TIMEOUT = 15.0
+
+    def __init__(self, url: str, mime: str, port: int = 0):
+        self.url = url
+        self.mime = mime or "audio/mpeg"
+        parsed = urllib.parse.urlsplit(url)
+        suffix = Path(parsed.path).suffix.lower()
+        if not re.fullmatch(r"\.[a-z0-9]{1,5}", suffix):
+            suffix = {
+                "audio/mpeg": ".mp3",
+                "audio/mp3": ".mp3",
+                "audio/aac": ".aac",
+                "audio/aacp": ".aac",
+                "audio/mp4": ".m4a",
+                "audio/ogg": ".ogg",
+                "audio/opus": ".opus",
+                "audio/flac": ".flac",
+                "audio/wav": ".wav",
+                "audio/x-wav": ".wav",
+            }.get(self.mime.lower(), "")
+        self.stream_path = f"/stream/{secrets.token_urlsafe(18)}{suffix}"
+        self.port = port
+        self.httpd: Optional[ThreadingHTTPServer] = None
+        self.thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._responses = set()
+        self._connections = set()
+        self._stopping = threading.Event()
+        self._httpd_ref = self._make_server()
+
+    def _make_server(self) -> ThreadingHTTPServer:
+        owner = self
+
+        class Server(ThreadingHTTPServer):
+            daemon_threads = True
+            block_on_close = False
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def _short_response(self, code: int, reason: str) -> None:
+                try:
+                    self.send_response(code, reason)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                except OSError:
+                    pass
+                self.close_connection = True
+
+            def do_HEAD(self):
+                if urllib.parse.urlsplit(self.path).path != owner.stream_path:
+                    self._short_response(404, "Not Found")
+                    return
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", owner.mime)
+                    self.send_header("Cache-Control", "no-cache, no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                except OSError:
+                    pass
+                self.close_connection = True
+
+            def do_GET(self):
+                if urllib.parse.urlsplit(self.path).path != owner.stream_path:
+                    self._short_response(404, "Not Found")
+                    return
+                if owner._stopping.is_set():
+                    self._short_response(503, "Service Unavailable")
+                    return
+                request = urllib.request.Request(owner.url, headers={
+                    "User-Agent": "Bitperfect-DLNA/1.1 (DLNA stream relay)",
+                    "Accept": "*/*",
+                    "Icy-MetaData": "0",
+                })
+                try:
+                    response = urllib.request.urlopen(
+                        request, timeout=owner.UPSTREAM_TIMEOUT
+                    )
+                except Exception:
+                    self._short_response(502, "Bad Gateway")
+                    return
+                try:
+                    with owner._lock:
+                        owner._responses.add(response)
+                        owner._connections.add(self.connection)
+                    content_type = str(
+                        response.headers.get("Content-Type") or owner.mime
+                    ).strip()
+                    if not content_type.lower().startswith(("audio/", "application/ogg")):
+                        content_type = owner.mime
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", content_type)
+                        self.send_header("Cache-Control", "no-cache, no-store")
+                        self.send_header("Pragma", "no-cache")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    read = getattr(response, "read1", response.read)
+                    while not owner._stopping.is_set():
+                        try:
+                            chunk = read(owner.READ_CHUNK)
+                        except Exception:
+                            break
+                        if not chunk:
+                            break
+                        try:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        except OSError:
+                            break
+                finally:
+                    self.close_connection = True
+                    with owner._lock:
+                        owner._responses.discard(response)
+                        owner._connections.discard(self.connection)
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
+
+        return Server(("0.0.0.0", self.port), Handler)
+
+    def start(self) -> None:
+        self.port = self._httpd_ref.server_address[1]
+        self.httpd = self._httpd_ref
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, name="dlna-stream-relay-http", daemon=True
+        )
+        self.thread.start()
+
+    def shutdown(self) -> None:
+        self._stopping.set()
+        httpd = self.httpd
+        self.httpd = None
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            except Exception:
+                pass
+        with self._lock:
+            responses = list(self._responses)
+            connections = list(self._connections)
+        for response in responses:
+            try:
+                response.close()
+            except Exception:
+                pass
+        for connection in connections:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                connection.close()
+            except OSError:
+                pass
+        if httpd is not None:
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+        if self.thread is not None:
+            self.thread.join(timeout=1.0)
 
 
 def transport_state(renderer: bridge.Renderer) -> str:

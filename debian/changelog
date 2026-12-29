@@ -1,3 +1,13 @@
+bitperfect-dlna (1.1.0~beta8) beta; urgency=medium
+
+  * Relay remote HTTPS MPRIS and manual stream casts byte-for-byte through a
+    temporary local HTTP server so renderers whose Android/TLS trust store
+    lacks the station's root CA (for example Android 11 without Sectigo
+    Public Server Authentication Root R46) can play stations without
+    transcoding. Plain HTTP streams remain direct.
+
+ -- Anton <anton.b1978@gmail.com>  Tue, 29 Dec 2026 19:05:00 +0200
+
 bitperfect-dlna (1.1.0~beta7) beta; urgency=medium
 
   * Restore fooyin MPRIS stream URLs whose query delimiter or existing

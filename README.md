@@ -106,7 +106,10 @@ unifies the player bridges, direct file casting and system-audio fallback:
   **Bitperfect_DLNA_Compat** PulseAudio sink is streamed as a live
   compatibility stream (not bit-perfect). MPRIS sources with no usable
   file/HTTP(S) URL (such as Spotify URIs) are routed to the compatibility
-  sink rather than muted in the silent sink.
+  sink rather than muted in the silent sink. Remote HTTPS streams from
+  MPRIS or manual URL casts are relayed byte-for-byte over a temporary LAN
+  HTTP server on this computer, so renderers whose Android/TLS trust store
+  lacks the station's root CA can still play them without transcoding.
 * **Compatibility stream**: choose FLAC (lossless) or Opus, and the Opus
   bitrate (96–320 kbps); changes restart an active compatibility stream.
 * **Auto-stop manual cast** (Settings): release a manually cast file
@@ -250,7 +253,7 @@ make deb
 # or: ./packaging/build-deb.sh
 ```
 
-The package is written to `dist/bitperfect-dlna_1.1.0~beta7_all.deb` and declares
+The package is written to `dist/bitperfect-dlna_1.1.0~beta8_all.deb` and declares
 all runtime dependencies listed under Requirements in its `Depends` field,
 including `pulseaudio-utils`, a PipeWire-Pulse or PulseAudio server
 (`pipewire-pulse | pulseaudio`), `librsvg2-common`, `ffmpeg`, and
@@ -258,7 +261,7 @@ including `pulseaudio-utils`, a PipeWire-Pulse or PulseAudio server
 in `Recommends` (installed by default with `apt`). Install it with:
 
 ```bash
-sudo apt install ./dist/bitperfect-dlna_1.1.0~beta7_all.deb
+sudo apt install ./dist/bitperfect-dlna_1.1.0~beta8_all.deb
 ```
 
 `apt` resolves and installs any missing dependencies automatically (graphical
@@ -268,7 +271,7 @@ dependencies; if `dpkg -i` was used already, finish with
 `sudo apt-get install -f`.
 
 GitHub Actions runs the regression tests, validates packaging files, builds
-the `.deb`, and uploads it as the `bitperfect-dlna_1.1.0~beta7_all` workflow artifact.
+the `.deb`, and uploads it as the `bitperfect-dlna_1.1.0~beta8_all` workflow artifact.
 
 Installed commands:
 

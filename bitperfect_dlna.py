@@ -33,7 +33,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import gi
 
@@ -321,7 +321,7 @@ def guess_url_mime(url: str) -> str:
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.1.0~beta7"
+APP_VERSION = "1.1.0~beta8"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -1284,7 +1284,7 @@ class Engine:
         # pass renderer validation.
         self.mpris_resource_duration_us = 0
         self.mpris_meta_key: Optional[tuple] = None
-        self.mpris_server: Optional[direct.FileServer] = None
+        self.mpris_server: Optional[Union[direct.FileServer, direct.StreamRelayServer]] = None
         self.mpris_seekable = False
         self.mpris_grace_until = 0.0
         self.mpris_pending_seek_us = 0
@@ -2171,11 +2171,12 @@ class Engine:
         kind = info["kind"]
         source = info["source"]
         metadata = info["metadata"]
-        server: Optional[direct.FileServer] = None
+        server: Optional[Union[direct.FileServer, direct.StreamRelayServer]] = None
         file_meta: Optional[dict] = None
         cue: Optional[dict] = None
         resource_duration_us = 0
         resolved_source = str(source)
+        source_url = str(source)
         if kind == "file":
             path = Path(source)
             if not path.is_file():
@@ -2196,12 +2197,14 @@ class Engine:
             ip = core.local_ip_for(remote_host)
             url = f"http://{ip}:{server.port}{server.track_path}"
         else:
-            url = str(source)
-            mime = guess_url_mime(url)
+            source_url = str(source)
+            mime = guess_url_mime(source_url)
+            server, url = self._start_url_relay(renderer, source_url, mime)
         cue_start_ms = int((cue or {}).get("start_ms") or 0)
         seek_target_us = max(0, int(position_us)) + cue_start_ms * 1000
         needs_seek = (
-            server is not None
+            kind == "file"
+            and server is not None
             and (position_us > 1_000_000 or cue_start_ms > 0)
         )
         didl_metadata = self._mpris_didl_metadata(metadata, resource_duration_us)
@@ -2226,7 +2229,7 @@ class Engine:
         self.mpris_url = url
         self.mpris_mime = mime
         self.mpris_kind = kind
-        self.mpris_source = resolved_source if kind == "file" else url
+        self.mpris_source = resolved_source if kind == "file" else source_url
         self.mpris_cue = cue
         self.mpris_resource_duration_us = resource_duration_us if kind == "file" else 0
         self.mpris_meta_key = (
@@ -2234,7 +2237,7 @@ class Engine:
             metadata.get("album"), metadata.get("length_us"),
         )
         self.mpris_server = server
-        self.mpris_seekable = server is not None
+        self.mpris_seekable = kind == "file" and server is not None
         self.mpris_pending_seek_us = seek_target_us if needs_seek else 0
         self.mpris_seek_attempts = 0
         self.mpris_paused_by_source = False
@@ -2247,7 +2250,7 @@ class Engine:
         if kind == "file":
             self._mpris_audio_properties = direct.audio_properties(file_meta or {})
         else:
-            self._mpris_audio_properties = self._url_audio_properties(url)
+            self._mpris_audio_properties = self._url_audio_properties(source_url)
         if old_server is not None:
             old_server.shutdown()
         if cue is not None:
@@ -2259,6 +2262,30 @@ class Engine:
         else:
             LOG.info("Bit-perfect cast: %s (%s) -> %s",
                      metadata.get("title") or url, info.get("identity"), url)
+
+    def _start_url_relay(
+        self, renderer: core.Renderer, url: str, mime: str
+    ) -> Tuple[Optional[direct.StreamRelayServer], str]:
+        """Relay remote HTTPS streams over LAN HTTP.
+
+        Older renderers may not trust the station's root CA. Fetching the
+        original stream bytes here (the PC trusts the CA) and serving them
+        over plain HTTP keeps the stream bit-identical without touching the
+        renderer's TLS trust store. Plain HTTP streams stay direct.
+        """
+        if urllib.parse.urlsplit(url).scheme.lower() != "https":
+            return None, url
+        server = direct.StreamRelayServer(url, mime, 0)
+        try:
+            server.start()
+            remote_host = urllib.parse.urlsplit(renderer.location).hostname or "127.0.0.1"
+            ip = core.local_ip_for(remote_host)
+            local_url = f"http://{ip}:{server.port}{server.stream_path}"
+            LOG.info("Relaying HTTPS stream %s -> %s", url, local_url)
+            return server, local_url
+        except Exception:
+            server.shutdown()
+            raise
 
     def _url_audio_properties(self, url: str) -> Dict[str, object]:
         cached = self._stream_properties_cache.get(url)
@@ -2883,14 +2910,17 @@ class Engine:
             url = f"http://{ip}:{server.port}{server.track_path}"
             display = path.name
         else:
-            url = str(value)
-            mime = guess_url_mime(url)
-            title = urllib.parse.unquote(Path(urllib.parse.urlsplit(url).path).name) or url
+            source_url = str(value)
+            mime = guess_url_mime(source_url)
+            title = urllib.parse.unquote(
+                Path(urllib.parse.urlsplit(source_url).path).name
+            ) or source_url
             artist = ""
             album = ""
             duration_ms = 0
             display = title
-            audio_props = self._url_audio_properties(url)
+            audio_props = self._url_audio_properties(source_url)
+            server, url = self._start_url_relay(renderer, source_url, mime)
         return {
             "source": raw_path,
             "kind": kind,
