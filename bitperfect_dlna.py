@@ -321,7 +321,7 @@ def guess_url_mime(url: str) -> str:
 
 APP_ID = "bitperfect-dlna"
 APP_NAME = "Bitperfect DLNA"
-APP_VERSION = "1.1.0~beta8"
+APP_VERSION = "1.1.0~beta9"
 APP_AUTHOR = "Antoxa78"
 APP_WEBSITE = "https://github.com/antoxa78/Bitperfect-DLNA"
 APP_DESCRIPTION = (
@@ -1917,7 +1917,7 @@ class Engine:
         self._drop_renderer(str(exc))
         self._set_ui("Renderer unavailable — retrying…")
 
-    def _call(self, renderer: core.Renderer, action: str, args: dict, timeout: float = 3.0) -> str:
+    def _call(self, renderer: core.Renderer, action: str, args: dict, timeout: float = 5.0) -> str:
         return core.soap_call(
             renderer.avtransport_control, renderer.avtransport_type,
             action, args, timeout=timeout,
@@ -1931,6 +1931,7 @@ class Engine:
         state_match = re.search(r"<CurrentTransportState>([^<]*)</CurrentTransportState>", info)
         uri_match = re.search(r"<CurrentURI>([^<]*)</CurrentURI>", media)
         state = state_match.group(1) if state_match else "UNKNOWN"
+        state = core.normalize_transport_state(state)
         uri = html.unescape(uri_match.group(1)) if uri_match else ""
         return state, uri
 
@@ -2198,7 +2199,8 @@ class Engine:
             url = f"http://{ip}:{server.port}{server.track_path}"
         else:
             source_url = str(source)
-            mime = guess_url_mime(source_url)
+            audio_props = self._url_audio_properties(source_url)
+            mime = direct.mime_for_stream(source_url, audio_props)
             server, url = self._start_url_relay(renderer, source_url, mime)
         cue_start_ms = int((cue or {}).get("start_ms") or 0)
         seek_target_us = max(0, int(position_us)) + cue_start_ms * 1000
@@ -2214,8 +2216,9 @@ class Engine:
                 "InstanceID": "0",
                 "CurrentURI": url,
                 "CurrentURIMetaData": self._didl(url, mime, didl_metadata),
-            })
-            self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+            }, timeout=core.RENDERER_START_TIMEOUT)
+            self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"},
+                       timeout=core.RENDERER_START_TIMEOUT)
             self.mpris_grace_until = time.monotonic() + 2.5
             if needs_seek:
                 self._try_seek(renderer, seek_target_us)
@@ -2250,7 +2253,7 @@ class Engine:
         if kind == "file":
             self._mpris_audio_properties = direct.audio_properties(file_meta or {})
         else:
-            self._mpris_audio_properties = self._url_audio_properties(source_url)
+            self._mpris_audio_properties = audio_props
         if old_server is not None:
             old_server.shutdown()
         if cue is not None:
@@ -2263,17 +2266,27 @@ class Engine:
             LOG.info("Bit-perfect cast: %s (%s) -> %s",
                      metadata.get("title") or url, info.get("identity"), url)
 
+    @staticmethod
+    def _is_lg_renderer(renderer: core.Renderer) -> bool:
+        name = (renderer.friendly_name or "").lower()
+        return bool(re.search(r"\blg\b", name)) or "webos" in name or "web0s" in name
+
     def _start_url_relay(
         self, renderer: core.Renderer, url: str, mime: str
     ) -> Tuple[Optional[direct.StreamRelayServer], str]:
-        """Relay remote HTTPS streams over LAN HTTP.
+        """Relay remote streams over LAN HTTP when the renderer needs it.
 
         Older renderers may not trust the station's root CA. Fetching the
         original stream bytes here (the PC trusts the CA) and serving them
         over plain HTTP keeps the stream bit-identical without touching the
-        renderer's TLS trust store. Plain HTTP streams stay direct.
+        renderer's TLS trust store. LG webOS renderers also require bounded
+        Range-capable HTTP responses even for plain HTTP radio streams, so
+        relay those too; plain HTTP streams stay direct for other renderers.
         """
-        if urllib.parse.urlsplit(url).scheme.lower() != "https":
+        scheme = urllib.parse.urlsplit(url).scheme.lower()
+        if scheme != "https" and not (
+            scheme == "http" and self._is_lg_renderer(renderer)
+        ):
             return None, url
         server = direct.StreamRelayServer(url, mime, 0)
         try:
@@ -2310,8 +2323,9 @@ class Engine:
                 url, self.mpris_mime or "audio/mpeg",
                 self._mpris_didl_metadata(metadata, self.mpris_resource_duration_us),
             ),
-        })
-        self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+        }, timeout=core.RENDERER_START_TIMEOUT)
+        self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"},
+                   timeout=core.RENDERER_START_TIMEOUT)
         self.mpris_grace_until = time.monotonic() + 2.5
         needs_seek = self.mpris_seekable and self._mpris_needs_seek(position_us)
         if needs_seek:
@@ -2765,8 +2779,9 @@ class Engine:
                 "CurrentURIMetaData": direct.didl_lite(
                     url, server.mime, "PC system audio", "Compatibility mode", "", 0
                 ),
-            })
-            self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+            }, timeout=core.RENDERER_START_TIMEOUT)
+            self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"},
+                       timeout=core.RENDERER_START_TIMEOUT)
         except Exception:
             server.shutdown()
             raise
@@ -2846,8 +2861,9 @@ class Engine:
                 url, self.compat_mime or "audio/ogg",
                 "PC system audio", "Compatibility mode", "", 0
             ),
-        })
-        self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+        }, timeout=core.RENDERER_START_TIMEOUT)
+        self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"},
+                   timeout=core.RENDERER_START_TIMEOUT)
         self.compat_grace_until = time.monotonic() + 2.5
         self.compat_paused = False
 
@@ -2911,7 +2927,6 @@ class Engine:
             display = path.name
         else:
             source_url = str(value)
-            mime = guess_url_mime(source_url)
             title = urllib.parse.unquote(
                 Path(urllib.parse.urlsplit(source_url).path).name
             ) or source_url
@@ -2920,6 +2935,7 @@ class Engine:
             duration_ms = 0
             display = title
             audio_props = self._url_audio_properties(source_url)
+            mime = direct.mime_for_stream(source_url, audio_props)
             server, url = self._start_url_relay(renderer, source_url, mime)
         return {
             "source": raw_path,
@@ -2972,8 +2988,9 @@ class Engine:
                     prepared["artist"], prepared["album"],
                     prepared["duration_ms"],
                 ),
-            })
-            self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"})
+            }, timeout=core.RENDERER_START_TIMEOUT)
+            self._call(renderer, "Play", {"InstanceID": "0", "Speed": "1"},
+                       timeout=core.RENDERER_START_TIMEOUT)
         except Exception:
             self._shutdown_prepared(prepared)
             raise

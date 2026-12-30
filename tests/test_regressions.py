@@ -294,6 +294,76 @@ class StreamRelayTests(unittest.TestCase):
         response.close.assert_called()
 
 
+    def test_relay_lg_range_request_gets_finite_206_and_canonical_mime(self):
+        response = Mock()
+        response.headers = {"Content-Type": "audio/aacp"}
+        response.read1.side_effect = [b"abc", b"def", b""]
+        server = direct.StreamRelayServer("https://radio.test/live", "audio/aacp", 0)
+        self.assertEqual(server.mime, "audio/aac")
+        self.assertTrue(server.stream_path.endswith(".aac"))
+        server.start()
+        try:
+            with patch.object(
+                direct.urllib.request, "urlopen", return_value=response
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+                conn.request("HEAD", server.stream_path)
+                head = conn.getresponse()
+                self.assertEqual(head.status, 200)
+                self.assertEqual(head.getheader("Content-Type"), "audio/aac")
+                self.assertEqual(head.getheader("Accept-Ranges"), "bytes")
+                size = int(head.getheader("Content-Length"))
+                self.assertGreater(size, 0)
+                head.read()
+                conn.close()
+
+                conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+                conn.request(
+                    "GET", server.stream_path, headers={"Range": "bytes=0-"}
+                )
+                reply = conn.getresponse()
+                self.assertEqual(reply.status, 206)
+                self.assertEqual(reply.getheader("Content-Type"), "audio/aac")
+                self.assertEqual(
+                    reply.getheader("Content-Length"), str(size)
+                )
+                self.assertEqual(
+                    reply.getheader("Content-Range"),
+                    f"bytes 0-{size - 1}/{size}",
+                )
+                self.assertEqual(reply.read(6), b"abcdef")
+                conn.close()
+        finally:
+            server.shutdown()
+
+    def test_relay_uses_upstream_length_when_present(self):
+        response = Mock()
+        response.headers = {
+            "Content-Type": "audio/mpeg", "Content-Length": "6",
+        }
+        response.read1.side_effect = [b"abc", b"def", b""]
+        server = direct.StreamRelayServer(
+            "https://radio.test/clip.mp3", "audio/mpeg", 0
+        )
+        server.start()
+        try:
+            with patch.object(
+                direct.urllib.request, "urlopen", return_value=response
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+                conn.request(
+                    "GET", server.stream_path, headers={"Range": "bytes=0-"}
+                )
+                reply = conn.getresponse()
+                self.assertEqual(reply.status, 206)
+                self.assertEqual(reply.getheader("Content-Length"), "6")
+                self.assertEqual(reply.getheader("Content-Range"), "bytes 0-5/6")
+                self.assertEqual(reply.read(), b"abcdef")
+                conn.close()
+        finally:
+            server.shutdown()
+
+
 class EngineTests(unittest.TestCase):
     def setUp(self):
         self.settings = copy.deepcopy(app.DEFAULT_SETTINGS)
@@ -308,6 +378,21 @@ class EngineTests(unittest.TestCase):
         self.engine.pulse = Mock()
         self.engine.monitor = Mock()
         self.engine.monitor.poll.return_value = []
+
+    def test_lg_vendor_transitioning_state_is_normalized(self):
+        device = renderer()
+        self.engine._call = Mock(side_effect=[
+            "<CurrentTransportState>LG_TRANSITIONING</CurrentTransportState>",
+            "<CurrentURI>http://renderer.test/stream</CurrentURI>",
+        ])
+        state, uri = self.engine._state_and_uri(device)
+        self.assertEqual(state, "TRANSITIONING")
+        self.assertEqual(uri, "http://renderer.test/stream")
+        with patch.object(
+            core, "soap_call",
+            return_value="<CurrentTransportState>LG_TRANSITIONING</CurrentTransportState>",
+        ):
+            self.assertEqual(direct.transport_state(device), "TRANSITIONING")
 
     def test_force_unity_setting_persists_without_touching_playback(self):
         with patch.object(core, "soap_call") as soap:
@@ -1218,6 +1303,54 @@ FILE "album.flac" WAVE
                 self.states[-1].audio_properties,
                 "MP3 · 44.1 kHz · 320 kbps",
             )
+        self.engine._release_mpris(None, stop=False)
+        relay.shutdown.assert_called_once()
+
+    def test_mpris_https_aac_stream_relays_with_aac_mime(self):
+        device = renderer()
+        url = "https://listen.soulradio.us/us"
+        info = {
+            "kind": "url", "source": url, "key": f"url:{url}",
+            "bus": "org.mpris.MediaPlayer2.fooyin",
+            "identity": "fooyin",
+            "metadata": {"title": "Station", "artist": "", "album": "",
+                         "length_us": 0},
+        }
+        relay = Mock(port=23456, stream_path="/stream/token.aac")
+        metadata = {"codec": "AAC", "sample_rate": 44100, "bitrate_kbps": 190}
+        self.engine._ensure_volume = Mock()
+        self.engine._call = Mock()
+        with patch.object(direct, "StreamRelayServer", return_value=relay) as relay_cls, \
+                patch.object(direct, "probe_stream_metadata", return_value=metadata), \
+                patch.object(core, "local_ip_for", return_value="192.168.1.50"):
+            self.engine._mpris_start(device, info, 0)
+            relay_cls.assert_called_once_with(url, "audio/aac", 0)
+            args = self.engine._call.call_args_list[0].args[2]
+            self.assertIn("http-get:*:audio/aac:*", args["CurrentURIMetaData"])
+        self.engine._release_mpris(None, stop=False)
+        relay.shutdown.assert_called_once()
+
+    def test_lg_http_stream_is_relayed_with_resolved_mime(self):
+        device = replace(renderer(), friendly_name="[LG] webOS TV OLED65C9PVA")
+        url = "http://listen.soulradio.us/us"
+        info = {
+            "kind": "url", "source": url, "key": f"url:{url}",
+            "bus": "org.mpris.MediaPlayer2.rustradio",
+            "identity": "Rust Radio",
+            "metadata": {"title": "Station", "artist": "", "album": "",
+                         "length_us": 0},
+        }
+        relay = Mock(port=23458, stream_path="/stream/token.aac")
+        metadata = {"codec": "AAC", "sample_rate": 44100, "bitrate_kbps": 193}
+        self.engine._ensure_volume = Mock()
+        self.engine._call = Mock()
+        with patch.object(direct, "StreamRelayServer", return_value=relay) as relay_cls, \
+                patch.object(direct, "probe_stream_metadata", return_value=metadata), \
+                patch.object(core, "local_ip_for", return_value="192.168.1.50"):
+            self.engine._mpris_start(device, info, 0)
+            relay_cls.assert_called_once_with(url, "audio/aac", 0)
+            args = self.engine._call.call_args_list[0].args[2]
+            self.assertIn("http-get:*:audio/aac:*", args["CurrentURIMetaData"])
         self.engine._release_mpris(None, stop=False)
         relay.shutdown.assert_called_once()
 
@@ -2907,7 +3040,7 @@ class PackagingDependencyTests(unittest.TestCase):
         self.assertIsNotNone(match)
         version = match.group(1)
         self.assertEqual(version, app.APP_VERSION)
-        self.assertEqual(version, "1.1.0~beta8")
+        self.assertEqual(version, "1.1.0~beta9")
         self.assertIn("~beta", version)
         self.assertNotIn("1.1.0beta", version)
 

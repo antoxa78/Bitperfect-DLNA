@@ -68,6 +68,54 @@ def mime_for(path: Path) -> str:
     return MIME_TYPES.get(path.suffix.lower(), "application/octet-stream")
 
 
+_MIME_ALIASES = {
+    "audio/aacp": "audio/aac",
+    "audio/x-aac": "audio/aac",
+    "audio/mp3": "audio/mpeg",
+    "audio/x-flac": "audio/flac",
+    "audio/x-ogg": "audio/ogg",
+    "audio/x-opus+ogg": "audio/ogg",
+}
+
+_CODEC_MIME_TYPES = {
+    "AAC": "audio/aac",
+    "AC-3": "audio/ac3",
+    "E-AC-3": "audio/eac3",
+    "ALAC": "audio/mp4",
+    "APE": "audio/x-ape",
+    "DTS": "audio/vnd.dts",
+    "FLAC": "audio/flac",
+    "MP2": "audio/mpeg",
+    "MP3": "audio/mpeg",
+    "OPUS": "audio/ogg",
+    "VORBIS": "audio/ogg",
+    "PCM": "audio/wav",
+    "WAVPACK": "audio/x-wavpack",
+    "WMA": "audio/x-ms-wma",
+    "WMA PRO": "audio/x-ms-wma",
+}
+
+
+def canonical_mime(mime: str) -> str:
+    """Normalize non-standard stream MIME aliases for DLNA renderers."""
+    value = str(mime or "").strip()
+    if not value:
+        return "audio/mpeg"
+    return _MIME_ALIASES.get(value.lower(), value)
+
+
+def mime_for_stream(url: str, properties: Optional[dict] = None) -> str:
+    """Best MIME type for an HTTP(S) stream from probe metadata or URL path."""
+    codec = str((properties or {}).get("codec") or "").strip().upper()
+    if codec in _CODEC_MIME_TYPES:
+        return _CODEC_MIME_TYPES[codec]
+    suffix = Path(urllib.parse.urlsplit(url).path).suffix.lower()
+    mime = MIME_TYPES.get(suffix)
+    if not mime:
+        mime = "audio/mpeg"
+    return canonical_mime(mime)
+
+
 _CODEC_LABELS = {
     "aac": "AAC",
     "ac3": "AC-3",
@@ -348,7 +396,7 @@ class StreamRelayServer:
 
     def __init__(self, url: str, mime: str, port: int = 0):
         self.url = url
-        self.mime = mime or "audio/mpeg"
+        self.mime = canonical_mime(mime)
         parsed = urllib.parse.urlsplit(url)
         suffix = Path(parsed.path).suffix.lower()
         if not re.fullmatch(r"\.[a-z0-9]{1,5}", suffix):
@@ -401,9 +449,33 @@ class StreamRelayServer:
                 if urllib.parse.urlsplit(self.path).path != owner.stream_path:
                     self._short_response(404, "Not Found")
                     return
+                total = bridge.LIVE_STREAM_SIZE
+                start, end, status = 0, total - 1, 200
+                range_header = self.headers.get("Range")
+                if range_header:
+                    try:
+                        start, end = bridge.parse_byte_range(range_header, total)
+                    except ValueError:
+                        try:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{total}")
+                            self.send_header("Content-Length", "0")
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                        except OSError:
+                            pass
+                        self.close_connection = True
+                        return
+                    status = 206
                 try:
-                    self.send_response(200)
+                    self.send_response(status)
                     self.send_header("Content-Type", owner.mime)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Length", str(end - start + 1))
+                    if status == 206:
+                        self.send_header(
+                            "Content-Range", f"bytes {start}-{end}/{total}"
+                        )
                     self.send_header("Cache-Control", "no-cache, no-store")
                     self.send_header("Connection", "close")
                     self.end_headers()
@@ -434,14 +506,59 @@ class StreamRelayServer:
                     with owner._lock:
                         owner._responses.add(response)
                         owner._connections.add(self.connection)
-                    content_type = str(
-                        response.headers.get("Content-Type") or owner.mime
-                    ).strip()
-                    if not content_type.lower().startswith(("audio/", "application/ogg")):
-                        content_type = owner.mime
+                    upstream_length = None
                     try:
-                        self.send_response(200)
-                        self.send_header("Content-Type", content_type)
+                        header_length = response.headers.get("Content-Length")
+                        if header_length is not None:
+                            parsed_length = int(header_length)
+                            if parsed_length >= 0:
+                                upstream_length = parsed_length
+                    except (TypeError, ValueError):
+                        upstream_length = None
+                    range_header = self.headers.get("Range")
+                    if range_header is None and upstream_length is None:
+                        # Preserve close-delimited streaming for plain clients
+                        # that do not send a Range request.
+                        status, length, total = 200, None, None
+                        start = 0
+                    else:
+                        total = (
+                            upstream_length
+                            if upstream_length is not None
+                            else bridge.LIVE_STREAM_SIZE
+                        )
+                        if range_header:
+                            try:
+                                start, end = bridge.parse_byte_range(
+                                    range_header, total
+                                )
+                            except ValueError:
+                                try:
+                                    self.send_response(416)
+                                    self.send_header(
+                                        "Content-Range", f"bytes */{total}"
+                                    )
+                                    self.send_header("Content-Length", "0")
+                                    self.send_header("Connection", "close")
+                                    self.end_headers()
+                                except OSError:
+                                    pass
+                                self.close_connection = True
+                                return
+                            status = 206
+                        else:
+                            start, end, status = 0, total - 1, 200
+                        length = end - start + 1
+                    try:
+                        self.send_response(status)
+                        self.send_header("Content-Type", owner.mime)
+                        self.send_header("Accept-Ranges", "bytes")
+                        if length is not None:
+                            self.send_header("Content-Length", str(length))
+                        if status == 206:
+                            self.send_header(
+                                "Content-Range", f"bytes {start}-{end}/{total}"
+                            )
                         self.send_header("Cache-Control", "no-cache, no-store")
                         self.send_header("Pragma", "no-cache")
                         self.send_header("Connection", "close")
@@ -450,18 +567,35 @@ class StreamRelayServer:
                     except OSError:
                         return
                     read = getattr(response, "read1", response.read)
+                    sent = 0
+                    skip = (
+                        start
+                        if upstream_length is not None and start > 0
+                        else 0
+                    )
                     while not owner._stopping.is_set():
+                        if length is not None and sent >= length:
+                            break
                         try:
                             chunk = read(owner.READ_CHUNK)
                         except Exception:
                             break
                         if not chunk:
                             break
+                        if skip:
+                            if len(chunk) <= skip:
+                                skip -= len(chunk)
+                                continue
+                            chunk = chunk[skip:]
+                            skip = 0
+                        if length is not None and len(chunk) > length - sent:
+                            chunk = chunk[:length - sent]
                         try:
                             self.wfile.write(chunk)
                             self.wfile.flush()
                         except OSError:
                             break
+                        sent += len(chunk)
                 finally:
                     self.close_connection = True
                     with owner._lock:
@@ -524,7 +658,9 @@ def transport_state(renderer: bridge.Renderer) -> str:
             "GetTransportInfo", {"InstanceID": "0"}, timeout=3.0,
         )
         match = re.search(r"<CurrentTransportState>([^<]*)</CurrentTransportState>", xml)
-        return match.group(1) if match else "UNKNOWN"
+        return bridge.normalize_transport_state(
+            match.group(1) if match else "UNKNOWN"
+        )
     except Exception:
         return "UNKNOWN"
 
@@ -649,10 +785,11 @@ def main() -> int:
                              "CurrentURIMetaData": didl_lite(
                                  stream_url, mime, title, artist, album, duration_ms
                              ),
-                         })
+                         }, timeout=bridge.RENDERER_START_TIMEOUT)
         started = True
         bridge.soap_call(renderer.avtransport_control, renderer.avtransport_type,
-                         "Play", {"InstanceID": "0", "Speed": "1"})
+                         "Play", {"InstanceID": "0", "Speed": "1"},
+                         timeout=bridge.RENDERER_START_TIMEOUT)
 
         print(f"Renderer : {renderer.friendly_name} ({renderer.location})")
         if path is not None:

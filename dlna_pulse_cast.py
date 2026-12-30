@@ -70,6 +70,52 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
+# A virtual Content-Length for unbounded live streams.  Some renderers (LG
+# webOS) issue a Range request and refuse to start playback unless the HEAD and
+# GET responses carry a finite Content-Length/Content-Range.  Keep the value
+# within signed 32-bit range so renderer HTTP parsers handle it safely.
+LIVE_STREAM_SIZE = (1 << 31) - 1
+# Some renderers (LG webOS) buffer several seconds before answering Play.
+RENDERER_START_TIMEOUT = 15.0
+
+
+def normalize_transport_state(state: str) -> str:
+    """Map vendor-specific transport states onto standard UPnP states."""
+    value = (state or "").strip()
+    if value == "LG_TRANSITIONING":
+        return "TRANSITIONING"
+    return state
+
+
+def parse_byte_range(value: Optional[str], size: int) -> Optional[tuple]:
+    """Parse one HTTP byte range against size; return (start, end).
+
+    Returns None when no range header is present and raises ValueError for an
+    unsatisfiable or malformed range.
+    """
+    if not value or not value.strip().lower().startswith("bytes="):
+        return None
+    if size <= 0:
+        raise ValueError("empty resource")
+    spec = value.strip()[6:].split(",", 1)[0].strip()
+    if not spec or "-" not in spec:
+        raise ValueError("invalid range")
+    first, _sep, last = spec.partition("-")
+    try:
+        if not first:
+            suffix = int(last)
+            if suffix <= 0:
+                raise ValueError("invalid suffix range")
+            return max(0, size - suffix), size - 1
+        start = int(first)
+        end = int(last) if last else size - 1
+    except ValueError as exc:
+        raise ValueError("invalid range") from exc
+    if start < 0 or end < start or start >= size:
+        raise ValueError("unsatisfiable range")
+    return start, min(end, size - 1)
+
+
 # ── UPnP discovery / SOAP control ─────────────────────────────────────────────
 
 @dataclass
@@ -795,11 +841,11 @@ def start_renderer_playback(renderer: Renderer, stream_url: str, mime: str,
         "InstanceID": "0",
         "CurrentURI": stream_url,
         "CurrentURIMetaData": didl,
-    })
+    }, timeout=RENDERER_START_TIMEOUT)
     soap_call(renderer.avtransport_control, renderer.avtransport_type, "Play", {
         "InstanceID": "0",
         "Speed": "1",
-    })
+    }, timeout=RENDERER_START_TIMEOUT)
 
 
 def renderer_current_uri(renderer: Renderer) -> Optional[str]:
@@ -1080,11 +1126,38 @@ class StreamServer:
             if path != self.stream_path:
                 conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 return
+            headers = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    name, value = line.split(":", 1)
+                    headers[name.strip().lower()] = value.strip()
+            total = LIVE_STREAM_SIZE
+            start, end, status = 0, total - 1, 200
+            range_header = headers.get("range")
+            if range_header:
+                try:
+                    start, end = parse_byte_range(range_header, total)
+                except ValueError:
+                    conn.sendall(
+                        b"HTTP/1.1 416 Range Not Satisfiable\r\n"
+                        + f"Content-Range: bytes */{total}\r\n".encode("ascii")
+                        + b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    return
+                status = 206
+            length = end - start + 1
+            status_line = "206 Partial Content" if status == 206 else "200 OK"
             if method == "HEAD":
                 header = (
-                    "HTTP/1.1 200 OK\r\n"
+                    f"HTTP/1.1 {status_line}\r\n"
                     f"Content-Type: {self.mime}\r\n"
-                    "Cache-Control: no-cache, no-store\r\n"
+                    "Accept-Ranges: bytes\r\n"
+                    f"Content-Length: {length}\r\n"
+                    + (
+                        f"Content-Range: bytes {start}-{end}/{total}\r\n"
+                        if status == 206 else ""
+                    )
+                    + "Cache-Control: no-cache, no-store\r\n"
                     "Connection: close\r\n\r\n"
                 )
                 conn.sendall(header.encode("ascii"))
@@ -1104,12 +1177,17 @@ class StreamServer:
 
             log(f"Stream client connected: {addr[0]}:{addr[1]}")
             header = (
-                "HTTP/1.1 200 OK\r\n"
+                f"HTTP/1.1 {status_line}\r\n"
                 f"Content-Type: {self.mime}\r\n"
-                "Cache-Control: no-cache, no-store\r\n"
+                "Accept-Ranges: bytes\r\n"
+                f"Content-Length: {length}\r\n"
+                + (
+                    f"Content-Range: bytes {start}-{end}/{total}\r\n"
+                    if status == 206 else ""
+                )
+                + "Cache-Control: no-cache, no-store\r\n"
                 "Pragma: no-cache\r\n"
                 "Connection: close\r\n"
-                "Transfer-Encoding: chunked\r\n"
                 "Access-Control-Allow-Origin: *\r\n\r\n"
             )
             conn.sendall(header.encode("ascii"))
@@ -1119,22 +1197,21 @@ class StreamServer:
             with self.lock:
                 self.proc = proc
             read_fd = proc.stdout.fileno()
-            while not self.stopping.is_set():
+            sent = 0
+            while not self.stopping.is_set() and sent < length:
                 try:
                     chunk = os.read(read_fd, 8192)
                 except OSError:
                     break
                 if not chunk:
                     break
-                frame = f"{len(chunk):X}\r\n".encode("ascii") + chunk + b"\r\n"
+                if len(chunk) > length - sent:
+                    chunk = chunk[:length - sent]
                 try:
-                    conn.sendall(frame)
+                    conn.sendall(chunk)
                 except OSError:
                     break
-            try:
-                conn.sendall(b"0\r\n\r\n")
-            except OSError:
-                pass
+                sent += len(chunk)
         except Exception as exc:
             if self.verbose:
                 log(f"stream client error: {exc}")

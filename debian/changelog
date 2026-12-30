@@ -1,3 +1,19 @@
+bitperfect-dlna (1.1.0~beta9) beta; urgency=medium
+
+  * Fix playback on LG webOS renderers: serve relayed live streams with
+    Range-capable HTTP responses and finite Content-Length/Content-Range
+    headers instead of chunked or close-delimited responses, and resolve the
+    stream MIME/extension from probed codec metadata (for example AAC radio
+    streams no longer advertised as audio/mpeg or .mp3).
+  * Relay plain HTTP radio streams through the local HTTP server for LG
+    webOS renderers as well, while keeping other renderers direct.
+  * Normalize LG's vendor-specific LG_TRANSITIONING transport state to the
+    standard TRANSITIONING state.
+  * Allow up to 15 seconds for renderer SetAVTransportURI/Play setup so LG
+    buffering does not abort casts, and add regression coverage.
+
+ -- Anton <anton.b1978@gmail.com>  Wed, 30 Dec 2026 21:10:00 +0200
+
 bitperfect-dlna (1.1.0~beta8) beta; urgency=medium
 
   * Relay remote HTTPS MPRIS and manual stream casts byte-for-byte through a
